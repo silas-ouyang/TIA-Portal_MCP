@@ -5,7 +5,13 @@ const path = require('path');
 const { spawn } = require('child_process');
 
 const REPO_ROOT = path.resolve(__dirname, '..', '..');
-const DEFAULT_TIA_MCP_EXE = path.join(
+const CUSTOM_PLCSIM_TIA_MCP_EXE = path.join(
+  REPO_ROOT,
+  'backups',
+  'runtime_v20_custom_v278_plcsim',
+  'TiaMcpServer.exe'
+);
+const DELIVERY_TIA_MCP_EXE = path.join(
   REPO_ROOT,
   'delivery',
   'TIA-MCP-Gateway-D-v1.4.3',
@@ -15,6 +21,9 @@ const DEFAULT_TIA_MCP_EXE = path.join(
   'v20',
   'TiaMcpServer.exe'
 );
+const DEFAULT_TIA_MCP_EXE = fs.existsSync(CUSTOM_PLCSIM_TIA_MCP_EXE)
+  ? CUSTOM_PLCSIM_TIA_MCP_EXE
+  : DELIVERY_TIA_MCP_EXE;
 const DEFAULT_PLCSIM_BRIDGE_EXE = path.join(
   REPO_ROOT,
   'plcsim-adv-bridge',

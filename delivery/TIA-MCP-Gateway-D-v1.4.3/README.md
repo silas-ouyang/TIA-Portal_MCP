@@ -2,9 +2,9 @@
 
 把三套西门子 TIA Portal 的 MCP 服务器收进**一个入口**，让 AI（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / Codex / Gemini CLI / WorkBuddy / opencode / DeepSeek Harness）能读写 PLC 程序、编译、下载。
 
-**这个包是完整的**：`1+5` 模块化网关 + 两套上游运行时（V20/V21 都在）+ 六个 skill + 10 宿主全量配置安装器，解压即用。
+**这个包是完整的**：`1+10` 模块化网关 + 两套上游运行时（V20/V21 都在）+ 六个 skill + 10 宿主全量配置安装器，解压即用。
 
-支持 **TIA Portal V15–V21.1**（V15–V19 只能走上游 A；V20/V21 优先走 B，默认 `lite` 65 工具 + `CallTool` 透传全量 238 工具）。
+支持 **TIA Portal V15–V21.1**（V15–V19 只能走上游 A；V20/V21 优先走 B `v2.7.11`，默认 `lite` 65 工具 + `CallTool` 透传全量 238 工具）。
 V20 和 V21 有几处实质差异（下载参数、HMI 连接方式），见 `快速开始.md` 的「V20 和 V21 的差异」。
 
 ---
@@ -13,13 +13,13 @@ V20 和 V21 有几处实质差异（下载参数、HMI 连接方式），见 `�
 
 ```text
 你用的 AI 客户端（10 类主流宿主均支持）
-        │  stdio (MCP 协议)
+        │  stdio (MCP 协议：Tools + Prompts)
         ▼
    ┌──────────┐
-   │  网关 D  │  15 个 d_* 工具 + d_call 全量透传（1+5 零第三方依赖模块）
+   │  网关 D  │  16 个 d_* 工具（只读模式 10 个）+ d_call + 4 个 MCP Prompts（1+10 零依赖模块）
    └────┬─────┘
-        ├── 上游 A   HTTP 127.0.0.1:8000   47 个工具            V15–V21.1
-        └── 上游 B   stdio 子进程           238 工具（默认 lite 65） V20/V21
+        ├── 上游 A   HTTP 127.0.0.1:8000   47 个工具                    V15–V21.1
+        └── 上游 B   stdio 子进程           238 工具（v2.7.11, lite 65） V20/V21
 ```
 
 **为什么要网关**：A 和 B 都能连博途，但**同一时刻只能有一个连上**（两个进程同时 attach 会抢 Openness 会话，报随机 rc 错误）。网关把这层收进代码：切上游自动断开上一个、进程生命周期与 8000 端口守卫自己管、跨进程锁防止多个 AI 客户端互抢，并在写入 SCL 块时提供备份与编译失败回滚保护。
@@ -30,9 +30,9 @@ V20 和 V21 有几处实质差异（下载参数、HMI 连接方式），见 `�
 
 | 目录 | 内容 | 要不要动 |
 |---|---|---|
-| `gateway/` | `gateway.js` + `lib/{utils,upstreams,lock,connect,blocks}.js` + Node 运行时 + `smoke-test.js` + `d.config.json` | 一般不改（需外部接管 8000 时可配 `adoptExternal`） |
+| `gateway/` | `gateway.js` + `lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts}.js` + Node 运行时 + `smoke-test.js` + `d.config.json` | 一般不改（可按需配 `adoptExternal`/`readOnly`/`presets`） |
 | `upstreams/a/` | 上游 A（tia-portal-mcp v1.4.1，47 工具，V15–V21.1） | 不改 |
-| `upstreams/b/` | 上游 B（TIA_MCP_Delivery v2.7.8，238 工具 / lite 65，V20/V21，含 C# 源码） | 不改 |
+| `upstreams/b/` | 上游 B（TIA_MCP_Delivery v2.7.11，238 工具 / lite 65，V20/V21，含 C# 源码） | 不改 |
 | `skills/` | 六个 AI 规则库（见下） | 安装时自动复制 |
 | `configs/` | 配置样例说明（实际模板运行安装脚本后生成到 `生成的配置/`） | 参考 |
 | `scripts/` | 启动/停止上游 A 的脚本 | 按需用 |
@@ -95,7 +95,7 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 
 ---
 
-## 15 个工具速查
+## 16 个工具速查
 
 | 工具 | 作用 |
 |---|---|
@@ -105,13 +105,14 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 | `d_connect` | 按版本或 `.apXX` 路径自动路由并连接；B 在进入 `OpenProject` 前遇基础设施失败自动保锁回落 A（支持 `fallback:false` 关闭） |
 | `d_use` | 强制切上游（自动断开上一个受管会话，不误杀外部接管会话） |
 | `d_list_tools` | 列工具（B 上带 `filter` 时同时查 lite 65 与全量 238 个工具） |
-| `d_call` | **透传任意上游任意工具**（B 不在 lite 档的工具自动走 `CallTool` 转发，支持 `retries` 指数退避；注：lite 下 `InvokeObject/InvokeService(allowWrite:true)` 仍受 B 的 `ToolBridge` 拦截） |
+| `d_call` | **透传任意上游任意工具**（B 不在 lite 档的工具自动走 `CallTool` 转发，支持 `retries` 指数退避，但变更工具超时按 `OUTCOME_UNKNOWN` 禁止自动重试；拦截危险导出路径；自动剥离 A `archive_project` 双后缀并附加 `needs_user_action` 指引；lite 下 `InvokeObject/InvokeService(allowWrite:true)` 仍受 B 的 `ToolBridge` 拦截） |
 | `d_tree` | 工程结构 |
-| `d_read_block` | 读块逻辑（B 默认可读梯形图骨架；传 `format:'s7dcl'` 自动解析子组，遇 V20 SCL 不支持 `s7dcl` 时默认精准报错引导改用 `xml` 或传 `fallback_to_xml:true`；注意原生 `ExportBlock(xml)` 不传 `group` 同样只查根目录，子组块读 `xml` 建议显式传 `group`） |
-| `d_write_block` | 写块（自动加 BOM + 默认 dry-run 计划；B 侧 `.scl` `confirm:true` 走声明校验、删前 XML 备份、`CompileAndDiagnosePlc` 编译门与失败自动 XML 回滚；支持 `group`/`res_content`/`allow_ob_source`/`allow_unbacked_overwrite`/`allow_multi_block`/`on_compile_error`） |
+| `d_read_block` | 读块逻辑（返回 `content_hash` 乐观并发锁指纹与 `diskVerification` 落盘检验；超 `maxItemChars` 整项省略且 `content_hash=null`；B 默认可读梯形图骨架；传 `format:'s7dcl'` 自动解析子组，遇 V20 SCL 不支持 `s7dcl` 时默认精准报错引导改用 `xml` 或传 `fallback_to_xml:true`） |
+| `d_write_block` | 写块（自动加 BOM + 默认 dry-run 计划；`lad-spec` 现同时支持 A/B 并内置防崩校验；B 侧 `.scl` `confirm:true` 走声明校验、删前 XML 备份、`CompileAndDiagnosePlc` 编译门与失败自动 XML 回滚；支持 `expected_hash` 乐观并发校验与 `written_source_hash`/`written_hash` 回传） |
 | `d_compile` / `d_save` / `d_offline` | 编译 / 保存（受 `pending_recovery.json` 阻断保护，支持 `allow_dirty_save` 与 `clear_pending_recovery`） / 离线 |
-| `d_download` | 下载到 PLC（缺网卡/IP 参数直接报错，不猜；A 上 `target_interface` 填 PLC IP(V15–V20) 或接口名(V21，如 `PN/IE_1` / `1 X1`)，B 上固定映射 `targetIpAddress`、V20/V21 一律填 PLC IP；A 需 `allow_physical_plc:true` 才写真机） |
+| `d_download` | 下载到 PLC（缺网卡/IP 参数直接报错，不猜；A 上 `target_interface` 填 PLC IP(V15–V20) 或接口名(V21，如 `PN/IE_1` / `1 X1`)，B 上固定映射 `targetIpAddress`、V20/V21 一律填 PLC IP；A 需 `allow_physical_plc:true` 才写真机；支持可选密码安全透传） |
 | `d_finish` | 收尾三连（转离线 → 编译 0 错 → 保存；遇 `pending_recovery.json` 默认阻断保存） |
+| `d_diag` | 统一诊断面板（`mode: all\|online\|plc_web\|audit`）：TIA 在线状态（已连接时）+ 可选 PLC Web API（`/api/jsonrpc`，需显式传 `plc_ip`，支持 `read_vars` / `browse_var` / `include_alarms`）+ 本地 `pending_recovery.json` 与 `runtime/d.log` 结构化审计尾部及 `usageSummary`；无需先 `d_connect` |
 
 ---
 
@@ -124,7 +125,9 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 | **端口 8000 守卫与安全回退** | 启动 A 前精准识别占用者 PID/指纹，外部 MCP 默认 fail-closed 拒绝静默接管；`B -> A` 回退严格限定于 `OpenProject` 之前，并保持 `active.lock` 不丢失 |
 | **下载必须显式确认** | `d_download` 要求 `confirm:true`，且 A 上还要 `allow_physical_plc:true` 才写实体 PLC |
 | **跨进程独占锁与审计** | 多个 AI 客户端同时跑时只允许一个持有 `active.lock`（丢失时立即停掉本进程托管子进程）；每次调用写 `gateway/runtime/d.log` |
-| **不猜参数** | 网卡、IP、目标接口必须用户明确给出，缺了直接报错 |
+| **只读模式与绑定预设** | `--read-only` / `D_READ_ONLY=1` / `config.readOnly` 隐藏写工具并向 B 传播只读策略；`config.presets` 硬绑定目标工程/PLC/导出目录，冲突即拦截 |
+| **`OUTCOME_UNKNOWN` 与路径守卫** | 写透传超时或断连返回 `outcome_unknown: true, retry_prohibited: true` 严禁盲重放；拦截盘符根/`Windows`/TIA 目录等危险导出路径，并做 `diskVerification` 落盘检验 |
+| **不猜参数与人工介入指引** | 网卡、IP、目标接口、密码绝不猜测；命中证书/授权/密码等 11 类场景自动返回 `needs_user_action: true` 引导人工处理 |
 
 ---
 
@@ -146,8 +149,8 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 
 ## 版本与来源
 
-- 网关 D：v1.4.3，零第三方依赖 Node（`1+5` 模块化结构：`gateway.js` 薄入口 + `gateway/lib/{utils,upstreams,lock,connect,blocks}.js`）
+- 网关 D：v1.4.3，零第三方依赖 Node（`1+10` 模块化结构：`gateway.js` 薄入口 + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts}.js`）
 - 上游 A：tia-portal-mcp v1.4.1（Python / PyInstaller）
-- 上游 B：TIA_MCP_Delivery v2.7.8（.NET Framework 4.8，MIT；含 `upstreams/b/tools` C# 源码参考）
+- 上游 B：TIA_MCP_Delivery v2.7.11（.NET Framework 4.8，MIT；含 `upstreams/b/tools` C# 源码参考）
 - 已在 TIA Portal V20 上验证：连接、读工程树、读写块（SCL / S7DCL / 中文分组）、编译、收尾保存、安全门（坏块拒绝保存）、HMI 设备与画面、多进程并发锁
-- 自检：隔离 `D_RUNTIME_DIR` 运行 `gateway/runtime/node.exe gateway/smoke-test.js`，覆盖 `1+5` 纯函数单测、`F1–F14` Mock 故障注入矩阵与离线 B 检查（不依赖 TIA 在运行，具体断言数量与通过情况以脚本末尾实测输出为准）
+- 自检：隔离 `D_RUNTIME_DIR` 运行 `gateway/runtime/node.exe gateway/smoke-test.js` 与 `test-gateway-offline.js`，覆盖 `1+10` 纯函数单测、`F1–F18` Mock 故障注入矩阵与离线 B 检查（不依赖 TIA 在运行，具体断言数量与通过情况以脚本末尾实测输出为准）

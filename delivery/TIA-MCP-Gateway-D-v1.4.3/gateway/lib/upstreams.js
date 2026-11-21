@@ -15,6 +15,7 @@ const path = require('path');
 const net = require('net');
 const { spawn, spawnSync, execFile } = require('child_process');
 const { PROTOCOL, VERSION, config, IS_WINDOWS, log, resolvePath } = require('./utils');
+const { isReadOnlyMode } = require('./safety');
 
 class McpError extends Error {
   constructor(err) {
@@ -830,12 +831,21 @@ class StdioUpstream extends Upstream {
         throw new Error(`${this.name} 可执行文件不存在：${sCmd}`);
       }
       const sCwd = resolvePath(launch.cwd) || path.dirname(sCmd);
-      log(`启动 ${this.name}: ${sCmd} ${(launch.args || []).join(' ')}`);
+      const readOnlyB = this.name === 'b' && (this.cfg.readOnly === true || isReadOnlyMode(config));
+      const launchArgs = [...(launch.args || [])];
+      if (readOnlyB && !launchArgs.includes('--read-only')) {
+        launchArgs.push('--read-only');
+      }
+      const launchEnv = { ...process.env, ...(launch.env || {}) };
+      if (readOnlyB) {
+        launchEnv.TIA_MCP_READ_ONLY = '1';
+      }
+      log(`启动 ${this.name}${readOnlyB ? ' [只读模式]' : ''}: ${sCmd} ${launchArgs.join(' ')}`);
       let proc;
       try {
-        proc = spawn(sCmd, launch.args || [], {
+        proc = spawn(sCmd, launchArgs, {
           cwd: sCwd,
-          env: { ...process.env, ...(launch.env || {}) },
+          env: launchEnv,
           windowsHide: true,
           stdio: ['pipe', 'pipe', 'pipe'],
         });
@@ -956,7 +966,7 @@ function buildUpstream(name, cfg) {
   return new StdioUpstream(name, cfg);
 }
 
-const ALIAS = { a: 'a', b: 'b', c: 'c', 'v1.4.1': 'a', 'v2.7.8': 'b', czarnak: 'c' };
+const ALIAS = { a: 'a', b: 'b', c: 'c', 'v1.4.1': 'a', 'v2.7.8': 'b', 'v2.7.11': 'b', czarnak: 'c' };
 
 function resolveName(input, upstreams) {
   if (!input) return null;

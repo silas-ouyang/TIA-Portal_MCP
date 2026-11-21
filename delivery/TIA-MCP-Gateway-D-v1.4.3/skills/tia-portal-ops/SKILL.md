@@ -1,6 +1,6 @@
 ---
 name: tia-portal-ops
-description: 本机三套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.8 238工具全量 / C=Czarnak 19工具批量+内容哈希）的统一操作规则、选型决策、工具映射与冲突裁决。任何涉及博途、TIA Portal、S7-1200/1500、WinCC、PLC 程序读写编译下载的任务，先按本规则选服务器、再按铁律执行。
+description: 本机三套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.11 238工具全量 / C=Czarnak 19工具批量+内容哈希）的统一操作规则、选型决策、工具映射与冲突裁决。任何涉及博途、TIA Portal、S7-1200/1500、WinCC、PLC 程序读写编译下载的任务，先按本规则选服务器、再按铁律执行；查官方文档可配合旁挂的 siemens-docs-mcp。
 ---
 
 # TIA Portal MCP 统一操作规则（三服务器版）
@@ -10,28 +10,32 @@ description: 本机三套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.8
 
 ## 0. 现在只有一个入口：网关 D
 
-已接入宿主默认挂载统一网关 **D**（`1+5` 零第三方依赖架构：`<交付包>/gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks}.js`），
-D 内部再路由到 A/B/C。所以实际调用的是 `d_*` 这 15 个工具，不是 §7 表里的原始工具名。
+已接入宿主默认挂载统一网关 **D**（`1+10` 零第三方依赖架构：`<交付包>/gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts}.js`），
+D 内部再路由到 A/B/C。所以实际调用的是 `d_*` 这 16 个工具（只读模式下暴露 10 个），另暴露 4 个原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc`），并与旁挂的官方只读文档服务器 `siemens-docs`（`search_docs` / `read_page` / `get_toc` / `list_publications`）互补。
 
 ```text
 d_status      看上游启动态、独占锁、external 接管标记与 pendingRecovery 告警
-d_doctor      体检：锁 / pending_recovery / 端口 8000 / 零进程 TIA 探测 / Openness 组 / B·C（deep:true 才实起 A）
+d_doctor      体检：锁 / pending_recovery / 端口 8000 / 零进程 TIA 探测 / Openness 组 / 完整性级别与程序集 / B·C（deep:true 才实起 A）
 d_versions    零进程探测本机已装 TIA 版本与路由建议（refresh 跳过 60s 缓存）
-d_connect     按版本/.apXX 自动路由并连接（OpenProject 前 B 基础设施失败保锁回落 A；fallback:false 可禁）
+d_connect     按版本/.apXX 自动路由并连接（OpenProject 前 B 基础设施失败保锁回落 A；TargetInvocationException 瞬时忙自动 3×1.5s 重试；fallback:false 可禁）
 d_use         强制切上游（自动断开上一个受管会话，不杀外部接管会话）
 d_tree        工程结构
-d_read_block  读块（B 默认 DescribeBlockLogic；s7dcl 自动查子组；xml 不传 group 仅查根目录；V20 SCL 失败可传 fallback_to_xml:true 回退 xml）
-d_write_block 写块（自动处理 BOM，默认只出计划；B .scl confirm:true 走 XML 备份+CompileAndDiagnosePlc+回滚 Saga）
+d_read_block  读块（返回 content_hash 乐观并发锁指纹 + diskVerification 落盘检验；超 maxItemChars 整项省略且 content_hash=null；B 默认 DescribeBlockLogic；s7dcl 自动查子组；xml 不传 group 仅查根目录；V20 SCL 失败可传 fallback_to_xml:true 回退 xml）
+d_write_block 写块（自动处理 BOM，默认只出计划；支持 expected_hash 乐观并发校验——取自 content_hash 或 "absent"，不匹配按 state_changed 拒写，成功返回 written_source_hash/written_hash；lad-spec 同时支持 A/B，.s7dcl/lad-spec 内置 wire# 自反馈防崩溃与 % 绝对地址校验；B .scl confirm:true 走 XML 备份+CompileAndDiagnosePlc+回滚 Saga）
 d_compile     编译并返回诊断（B 走 CompileAndDiagnosePlc）
 d_save        保存（遇 pending_recovery.json 默认阻断；支持 allow_dirty_save / clear_pending_recovery）
 d_offline     转离线
-d_download    下载（缺参数直接报错，不猜；A 上 V15–V20 填 PLC IP、V21 填接口名；B 上固定映射 targetIpAddress，V20/V21 一律填 PLC IP）
+d_download    下载（缺参数直接报错，不猜；A 上 V15–V20 填 PLC IP、V21 填接口名；B 上固定映射 targetIpAddress，V20/V21 一律填 PLC IP；支持可选密码透传）
 d_finish      收尾三连（转离线→编译 0 错→保存；遇 pending_recovery.json 默认阻断，支持 allow_dirty_save）
-d_call        任意上游任意工具透传（支持 timeoutMs 与 retries 退避）
+d_call        任意上游任意工具透传（支持 timeoutMs 与 retries 退避，但写工具遇超时/断连触发 OUTCOME_UNKNOWN 禁重放；拦危险导出路径；自动剥离 A archive_project 双后缀并附着人工指引）
 d_list_tools  查某上游可见工具（B 带 filter 时同步查全量 238 工具）
+d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在线状态（已连接时）+ 可选 PLC Web API（/api/jsonrpc，需显式传 plc_ip，支持 read_vars/browse_var/include_alarms）+ pending_recovery.json 与 d.log 审计尾部及 usageSummary 统计；无需先 d_connect
 ```
 
 要点：
+
+- **只读模式与绑定预设**：启动参数 `--read-only`、环境变量 `D_READ_ONLY=1` 或配置 `readOnly:true` 会激活全栈只读保护（隐藏 6 个写工具、`d_call` 拦截写透传、向 B 传播 `--read-only` / `TIA_MCP_READ_ONLY=1`）。`d.config.json` 中配 `presets: { project_file_path, plc, export_dir }` 可锁定工程与 PLC 目标参数（从 schema 移除且传入冲突值拒写）。
+- **人工介入分流（`needs_user_action`）与 `OUTCOME_UNKNOWN`**：命中证书信任、机密组态密码、Openness 授权、网卡别名、已在线操作、TIA 瞬时忙（`TargetInvocationException`）、Low 完整性级别（`0x80131515`）或 `rc=20` 改 IP 时，网关会在错误体自动附带 `needs_user_action: true` 与 `user_action.steps`。若写操作因超时/断连返回 `outcome_unknown: true, retry_prohibited: true`，**严禁自动重试**，必须先读回实际状态。遇到 `needs_user_action` 同理立即停止重试并原样告知用户。
 
 - **体检零拉起 & 端口 8000 守卫**：`d_doctor` 与 `d_versions` 默认不拉起 A/B（需实起 A 才传 `deep:true`，查外部 MCP `serverInfo` 传 `with_server_info:true`）。端口 8000 被外部进程占用时默认 **fail-closed 拒绝静默接管**；仅当 `d.config.json` 中 `upstreams.a.adoptExternal:true`（或 `reclaimOrphan:true`）时接管并标 `external:true`（断开/退出绝不 `killTree` 外部服务）。
 - **连接锁与安全回退**：第二个宿主**无论调哪个上游都会被 `active.lock` 挡住**，提示“另一个网关实例正在占用 TIA”，失锁时立即通过 `onLockLost` 停掉托管子进程。`d_connect` 仅在 `OpenProject` 之前遇到 B 基础设施故障时保锁自动回退 A；一旦进入 `OpenProject` 后严禁强杀切回。
@@ -51,9 +55,9 @@ d_list_tools  查某上游可见工具（B 带 filter 时同步查全量 238 工
 
 ## 1. 三台服务器
 
-| | **A：tia-portal-mcp v1.4.1** | **B：TIA_MCP_Delivery v2.7.8** | **C：Czarnak tia-portal-mcp** |
+| | **A：tia-portal-mcp v1.4.1** | **B：TIA_MCP_Delivery v2.7.11** | **C：Czarnak tia-portal-mcp** |
 |---|---|---|---|
-| 位置 | `<交付包>/upstreams/a/`（tia-portal-mcp v1.4.1） | `<交付包>/upstreams/b/`（TIA_MCP_Delivery v2.7.8） | GitHub `Czarnak/tia-portal-mcp`（需自建） |
+| 位置 | `<交付包>/upstreams/a/`（tia-portal-mcp v1.4.1） | `<交付包>/upstreams/b/`（TIA_MCP_Delivery v2.7.11） | GitHub `Czarnak/tia-portal-mcp`（需自建） |
 | 实现 | Python / PyInstaller | .NET 4.8 | .NET 10 宿主 + .NET 4.8 worker（双进程） |
 | 传输 | HTTP，固定 8000 | stdio 或 HTTP 8765 | stdio（NuGet `TiaMcpServer`） |
 | 支持版本 | **V15 – V21.1** | **V20 / V21** | **仅 V21** |
@@ -83,17 +87,17 @@ d_list_tools  查某上游可见工具（B 带 filter 时同步查全量 238 工
 补充判据：
 - **要 HMI、要 `ScaffoldProject`、要 V21 版本控制** → 只有 B、C 有，B 更成熟
 - **要跨引用（cross-reference）诊断** → B 有 `GetCrossReferences`（在默认 lite 档里），C 的 `read_cross_references` 支持更细的过滤；两家都能做，C 更细
-- **要一次改很多对象且怕覆盖别人的改动** → 只有 C 有内容哈希
+- **要一次改很多对象且怕覆盖别人的改动** → C 原生有 `expectedContentHash` 内容哈希；A/B 工作流下网关 D 也提供 `d_read_block.content_hash` / `d_write_block.expected_hash` 乐观并发锁（`state_changed` 拦截），见 §3 铁律 4
 - **V16 老工程** → 只有 A
 
 ## 3. 铁律（三台通用）
 
 1. **先建立并验证绑定，再动手**
    A：`check_openness_prerequisites` → `connect_tia`；B：`Bootstrap` → `Connect`/`AttachToOpenProject`；C：`bind_project`（未绑定一切读写都 `binding_conflict`）。
-2. **绝不自动点 UAC / Openness 授权窗**。弹窗是 Siemens 安全机制，必须提醒用户人工点"是，全部接受"。B 的 `Doctor(fix=true)` 会自动加组并可能弹 UAC —— 先问用户，同意后才用。
+2. **绝不自动点 UAC / Openness 授权窗**。弹窗是 Siemens 安全机制，必须提醒用户人工点"是，全部接受"。B 的 `Doctor(fix=true)` 会自动加组并可能弹 UAC —— 先问用户，同意后才用。**任何工具返回 `needs_user_action=true` 时，立即停止自动重试，原样把 `user_action.steps` 展示给用户并等待确认后再重试一次**。
 3. **改工程前先离线**：`go_offline` / `GoOffline`。在线状态下写块、改硬件一律拒绝。
 4. **写前必读，且读同一对象、同一格式**
-   C 把这条变成硬约束（`plc_write` 要 `expectedContentHash`，对不上就 `state_changed`）；A/B 上同样执行：读完立刻写，中间不插入其他写操作。
+   C 把这条变成硬约束（`plc_write` 要 `expectedContentHash`，对不上就 `state_changed`）；A/B 上同样执行：读完立刻写，中间不插入其他写操作。此外网关 D 自带乐观并发锁：`d_read_block` 返回 `content_hash`（SHA-256 指纹，带 `xml:`/`s7dcl:`/`logic:`/`a:` 格式前缀），`d_write_block` 传 `expected_hash`（取自该 `content_hash` 或 `"absent"` 表示块尚不存在），实写前校验，不匹配按 `state_changed` 快速失败拦截，成功返回 `written_source_hash`/`written_hash`——即 A/B 工作流也具备 CAS 保护
 5. **写完必编译**：`compile_plc` / `CompileAndDiagnosePlc` / `compile_check`，必须 0 错。编译不过不许保存、不许下载。
 6. **编译过才保存**：`save_project` / `SaveProject`。不保存等于没做。
 7. **批量写要小、失败先复核再重试**
@@ -160,7 +164,7 @@ A 原本强制、B 不强制、C 无立场。**按上游分开裁决**，不要�
 
 ## 7. 工具映射表
 
-| 意图 | A（v1.4.1） | B（v2.7.8） | C（Czarnak） |
+| 意图 | A（v1.4.1） | B（v2.7.11） | C（Czarnak） |
 |---|---|---|---|
 | 环境自检 | `check_openness_prerequisites`、`detect_tia_installations` | `Bootstrap`、`Doctor` | `get_project_status`、`bind_project(list_*)` |
 | 绑定 / 连接 | `connect_tia` / `disconnect_tia` | `Connect` / `AttachToOpenProject` | **`bind_project`**（`forceRebind` 切换） |
@@ -191,12 +195,19 @@ C 上先 `bind_project` 再调任何读写——未绑定必失败。
 | LAD 载体 | `write_lad_block` 紧凑 spec（V20U4+） | S7DCL 文本，禁手写 FlgNet XML | 只有 XML 格式 | **V20/V21 都能用 B 的 S7DCL**（V20 从 20 起就支持 `ImportFromDocuments`）；A 的紧凑 LAD 需 V20U4+；C 只能 XML。三者都不许手写 FlgNet XML |
 | 起点 | `check_openness_prerequisites` | `Bootstrap` | `bind_project` | 各按所在服务器走，不跨服务器照搬 |
 | 项目绑定 | 无此概念 | 无此概念 | **fail-closed，必须先绑** | 统一心智：先建立并验证会话绑定再操作 |
-| 写并发 | 无保护 | 无保护 | **`expectedContentHash` 乐观锁** | 有 C 用 C；A/B 上靠"读完立刻写"降风险 |
+| 写并发 | 无保护 | 无保护 | **`expectedContentHash` 乐观锁** | 有 C 用 C 的 `expectedContentHash`；A/B 上网关 D 也提供 CAS：`d_read_block.content_hash` + `d_write_block.expected_hash`（`state_changed` 拦截），无 C 时也用；再配合"读完立刻写"降风险 |
 | 预览 | 无 dryRun | `dryRun=true` | `dryRun=true` | 有 dryRun 必须先预览；A 上用小步单对象替代 |
 | 批量失败 | 单次失败即止 | 逐元素收集 | **首错即停、不回滚** | 批量要小；失败先读回复核再决定重试 |
 | Openness 组 | 只告知 | `Doctor(fix=true)` 自动加 | 未明说 | 先问用户，同意才自动修 |
 | 权限模式 | 全量 | lite/full 档 | **read-only / read-write / full** | 只读巡检优先 read-only（C）/ lite（B）；写入再升档 |
 | 在线/下载 | 支持 | 支持 | **不支持（无 PLC 启停）** | 要下载或在线监控，只能用 A 或 B |
+
+### 上游 A `v1.4.1` 已知边界（走 V16 或回退 A 时注意）
+
+- `compare_plc_to_online`：离线调用时不会报 `not_online`，且底层返回值语义为 `content_different`——务必先确认在线，勿把无差异布尔值反向误读为一致。
+- `backup_plc_software`：遇到单个不一致块会令整批备份失败，存在未编译块时改用逐块导出或 B。
+- `archive_project`：原生传入 `.zapXX` 后缀会生成双后缀（如 `.zap20.zap20`）；经 `d_call` 调用时网关 D 已自动剥离末尾 `.zap*`。
+- `detect_tia_installations`：未过滤 `S7-PLCSIM` / `Startdrive` 等伴生产品；版本路由请以网关 D 零进程 `d_versions` 为准。
 
 ## 9. 收尾检查清单
 

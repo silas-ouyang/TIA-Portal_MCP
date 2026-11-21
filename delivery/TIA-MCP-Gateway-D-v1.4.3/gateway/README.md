@@ -7,48 +7,54 @@ AI 客户端（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / C
         │  stdio (MCP)
         ▼
    ┌──────────┐
-   │    D     │  15 个 d_* 工具 + d_call 全量透传
+   │    D     │  16 个 d_* 工具 + d_call 全量透传
    └────┬─────┘
         ├── A  tia-portal-mcp v1.4.1   HTTP 127.0.0.1:8000   47 工具            V15–V21.1
-        └── B  TIA_MCP_Delivery v2.7.8 stdio 子进程           238 工具(lite 65)   V20/V21
+        └── B  TIA_MCP_Delivery v2.7.11 stdio 子进程          238 工具(lite 65)   V20/V21
 ```
 
-零第三方 npm 依赖，仅需 Node 18+（包内自带 `runtime/node.exe`）。
+零第三方 npm 依赖，仅需 Node 18+（包内自带 `runtime/node.exe`）。可旁挂官方只读文档服务器 `siemens-docs-mcp`（实时查询 `docs.tia.siemens.cloud`）与本地 Skills 互补。
 
 ## 为什么要有 D
 
 三套 MCP 各管一段：A 会写紧凑 LAD、B 能建整套工程和 HMI、C 有内容哈希和跨引用。但它们是**互斥**的——同一时刻只能有一个进程 attach TIA Openness，否则抢会话报随机 rc 错误。
 
-D 把会话与事务护栏收进代码：切上游自动断开上一个受管会话、跨进程锁与失锁停机、8000 端口指纹守卫、SCL 删前备份与编译门回滚、收尾防脏保存，以及 UTF-8/BOM 编码坑兜底。
+D 把会话与事务护栏收进代码：切上游自动断开上一个受管会话、跨进程锁与失锁停机、8000 端口指纹守卫、只读硬门禁与绑定预设、`OUTCOME_UNKNOWN` 禁重放、SCL 删前备份与编译门回滚、收尾防脏保存，以及 UTF-8/BOM 编码与落盘校验兜底。
 
-## 模块结构（`1+5` 零第三方依赖）
+## 模块结构（`1+10` 零第三方依赖）
 
-- `gateway.js`：薄入口，唯一持有 `{ active, upstreams, callQueue }`、`TOOLS` schema、`statusSnapshot`、`ensureUpstream` / `deactivate` / `setActive` / `callAnyTool`、轻处理器及 stdio 主循环，`module.exports` 透传纯函数供单测。
-- `lib/utils.js`：无状态常量与纯函数（`slug`、`stripRoot`、`writeBlockFile`、`compileHasErrors`、`normalizeBlockTarget`、`versionFromPath` 等）。
-- `lib/upstreams.js`：`Upstream` / `HttpUpstream`（A）/ `StdioUpstream`（B/C）、`killTree` 与 `probePort8000` 端口指纹探测。
+- `gateway.js`：薄入口，唯一持有 `{ active, upstreams, callQueue }`、`buildTools` / `TOOLS` schema、`statusSnapshot`、`ensureUpstream` / `deactivate` / `setActive` / `callAnyTool`、轻处理器、MCP `tools/*` & `prompts/*` 调度，`module.exports` 透传纯函数供单测。
+- `lib/utils.js`：无状态常量与纯函数（`slug`、`stripRoot`、`writeBlockFile`、`compileHasErrors`、`normalizeBlockTarget`、`versionFromPath` 等；`collectBlockFiles` 支持超预算文档整项省略而非静默截断；`fail()` 自动挂接人工介入分类）。
+- `lib/upstreams.js`：`Upstream` / `HttpUpstream`（A）/ `StdioUpstream`（B/C，支持向 B 传播 `--read-only` 与 `TIA_MCP_READ_ONLY=1`）、`killTree` 与 `probePort8000` 端口指纹探测。
 - `lib/lock.js`：`createLockManager`，管理 `active.lock`、`d.log` 审计与 `pending_recovery.json` 恢复挂起标记。
-- `lib/connect.js`：`probeLocalTia`（单次 PowerShell 零进程采集注册表/PublicAPI/Portal/Openness 组，缓存 60s）、`routeCandidates`、`handleDoctor`、`handleVersions`、`handleConnect`。
-- `lib/blocks.js`：`handleReadBlock`、`handleWriteBlock`（Phase 0 预检 + XML 备份 + `CompileAndDiagnosePlc` 编译门 + 自动 XML 回滚 Saga）、`runPlan` 与纯函数导出。
+- `lib/connect.js`：`probeLocalTia`（单次 PowerShell 零进程采集注册表/PublicAPI/Portal/Openness 组，缓存 60s）、`checkIntegrityAndAssemblies`（Windows Low 完整性级别与 Openness 程序集实体检验）、`TargetInvocationException` 瞬时忙 3×1.5s 重试、`routeCandidates`、`handleDoctor`、`handleVersions`、`handleConnect`。
+- `lib/blocks.js`：`handleReadBlock`（带 `diskVerification` 落盘检验与超限整项省略）、`handleWriteBlock`（支持 A/B 双上游 `lad-spec`、`.s7dcl` 静态防崩守卫、Phase 0 预检 + XML 备份 + `CompileAndDiagnosePlc` 编译门 + 自动 XML 回滚 Saga）、`runPlan`（带 `OUTCOME_UNKNOWN` 标志）与纯函数导出。
+- `lib/diag.js`：`d_diag` 统一诊断面板（TIA 在线状态探测 / 可选 PLC Web API `/api/jsonrpc` 含 `PlcProgram.Browse`·`PlcProgram.Read`·`Alarms.Browse` / `pending_recovery.json` 与 `d.log` 审计尾部及 `usageSummary` 调用统计）。
+- `lib/user_actions.js`：结构化「人工介入」错误分类器（11 类 Openness 无法自动处理的场景，命中时附加 `needs_user_action: true` 与 `user_action.steps`）。
+- `lib/lad_builder.js`：LAD 紧凑规格编译器（`renderLadBlock` / `validateLadSpec`）与 `.s7dcl` 静态防崩溃守卫（`validateS7dclSource`，拦截自反馈 `wire#`、绝对地址 `%M0.0`、内联中文标题及缺失 `S7_Language`）。
+- `lib/safety.js`：只读模式（`--read-only` / `D_READ_ONLY=1` / `config.readOnly`）硬拦截与 `CallTool` 递归解包、绑定预设（`presets`）冲突检查、`OUTCOME_UNKNOWN` 禁重放判定、危险导出路径校验、以及 `.xml` / `.s7res` 落盘可读性检验。
+- `lib/prompts.js`：原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc`），供不含本地 Skills 的客户端通过 `prompts/list` 与 `prompts/get` 调用。
 
-## 工具面（15 个）
+## 工具面（16 个）
 
 | 工具 | 作用与关键参数 |
 |---|---|
 | `d_status` | 查看启动状态、独占锁、外部接管标记（`external`）、`pendingRecovery` 与版本信息 |
-| `d_doctor` | 一次性体检（`exclusive-lock`、`pending-recovery`、`port-8000`、`tia-installed`、`openness-group`、`running-portals`、`upstream-a/b/c`）。默认快速零拉起；支持 `deep`（实起 A）、`refresh`（跳过 60s 缓存）、`with_server_info`（探 MCP `serverInfo` 并配对 `DELETE` 清会话）、`clear_pending_recovery` |
+| `d_doctor` | 一次性体检（`exclusive-lock`、`pending-recovery`、`port-8000`、`tia-installed`、`openness-group`、`integrity-level`、`openness-assemblies`、`running-portals`、`upstream-a/b/c`）。默认快速零拉起；支持 `deep`（实起 A）、`refresh`（跳过 60s 缓存）、`with_server_info`（探 MCP `serverInfo` 并配对 `DELETE` 清会话）、`clear_pending_recovery` |
 | `d_versions` | 零进程探测已装 TIA 版本与路由建议；支持 `refresh` |
 | `d_use` | 强制切到 `a` / `b` / `c`，自动断开上一个受管会话 |
 | `d_list_tools` | 列出某上游的可见工具；B 上带 `filter` 时同时调 `FindTools` 查全量 238 工具 |
-| `d_call` | **透传任意上游工具**；B 不在 lite 档的工具自动走 `CallTool` 转发；支持 `timeoutMs`、`retries` 指数退避 |
-| `d_connect` | 按 `version` 或 `project_file_path`（`.apXX`）自动路由并连接；B 在进入 `OpenProject` 前遇基础设施失败自动保锁回落 A（传 `fallback: false` 可禁用）；支持 `plc_name` |
+| `d_call` | **透传任意上游工具**；B 不在 lite 档的工具自动走 `CallTool` 转发；支持 `timeoutMs`、`retries` 指数退避（但变更类工具遇超时/断连按 `OUTCOME_UNKNOWN` 禁止自动重试）；前置校验危险导出路径；自动剥离 A `archive_project` 的 `.zap*` 后缀并在失败时附带 `needs_user_action` |
+| `d_connect` | 按 `version` 或 `project_file_path`（`.apXX`）自动路由并连接；`TargetInvocationException` 瞬时忙自动 3×1.5s 重试；B 在进入 `OpenProject` 前遇基础设施失败自动保锁回落 A（传 `fallback: false` 可禁用）；支持 `plc_name` |
 | `d_tree` | 读工程结构（`get_plc_inventory` / `GetProjectTree` / `browse_project_tree`） |
-| `d_read_block` | 读块逻辑：`block`、`group`、`plc`、`format`、`fallback_to_xml`。B 默认走 `DescribeBlockLogic`；传 `format: "s7dcl"` 时自动用 `GetBlocksWithHierarchy` 定位子组并导回，遇 V20 SCL 抛 `EngineeringNotSupportedException` 默认报错引导改用 `xml`（或传 `fallback_to_xml: true` 自动回退 `ExportBlock`） |
-| `d_write_block` | 写块：支持 `block`、`format`（`scl`/`s7dcl`/`xml`/`lad-spec`）、`content`/`source_path`、`res_content`、`plc`、`group`、`overwrite`、`allow_ob_source`、`allow_unbacked_overwrite`、`allow_multi_block`、`on_compile_error`（`rollback` \| `keep`）、`confirm`。默认 dry-run；B 侧 `.scl` `confirm: true` 走全事务备份与回滚 |
+| `d_read_block` | 读块逻辑：`block`、`group`、`plc`、`format`、`fallback_to_xml`，返回 `content_hash`（SHA-256 乐观并发锁指纹，格式前缀如 `xml:`/`s7dcl:`/`logic:`/`a:`）与 `diskVerification`（非空及 `.xml`/`.s7res` 格式校验）。单文件超 `maxItemChars`（默认 `120000`，可用 `D_MAX_ITEM_CHARS` 调整）时整项省略（`omitted: true, content: null`, `content_hash: null`）避免静默截断。B 默认走 `DescribeBlockLogic`；传 `format: "s7dcl"` 时自动用 `GetBlocksWithHierarchy` 定位子组并导回，遇 V20 SCL 抛 `EngineeringNotSupportedException` 默认报错引导改用 `xml`（或传 `fallback_to_xml: true` 自动回退 `ExportBlock`） |
+| `d_write_block` | 写块：支持 `block`、`format`（`scl`/`s7dcl`/`xml`/`lad-spec`）、`content`/`source_path`、`res_content`、`plc`、`group`、`overwrite`、`allow_ob_source`、`allow_unbacked_overwrite`、`allow_multi_block`、`on_compile_error`（`rollback` \| `keep`）、`confirm`。`lad-spec` 现同时支持 A 与 B（B 自动编译为 `.s7dcl` + `<root />` `.s7res`），`.s7dcl`/`lad-spec` 内置防崩静态校验。默认 dry-run；支持 `expected_hash`（取自 `d_read_block.content_hash` 或 `"absent"`，不匹配按 `state_changed` 拒写并返回 `written_source_hash`/`written_hash` 于成功时）；B 侧 `.scl` `confirm: true` 走全事务备份与回滚 |
 | `d_compile` | 编译并返回诊断（A: `compile_plc` / B: `CompileAndDiagnosePlc` / C: `compile_check`）；`plc` |
-| `d_save` | 保存工程；存在 `pending_recovery.json` 时默认阻断，支持 `allow_dirty_save` 与 `clear_pending_recovery` |
+| `d_save` | 保存工程；存在 `pending_recovery.json` 时默认阻断以免覆盖磁盘旧块；支持 `allow_dirty_save` 与 `clear_pending_recovery` |
 | `d_offline` | 转离线（`plc`） |
-| `d_download` | 下载到 PLC（缺网卡/IP 直接报错；A 需 `allow_physical_plc: true`；支持 `allow_cpu_stop`、`start_cpu_after_download`、`confirm`） |
+| `d_download` | 下载到 PLC（缺网卡/IP 直接报错；A 需 `allow_physical_plc: true`；支持 `allow_cpu_stop`、`start_cpu_after_download` 及可选 `password` / `plc_master_secret_password` / `module_read_password` / `module_write_password` 透传，`confirm`） |
 | `d_finish` | 收尾三连：转离线 → 编译（`requireZeroErrors` 默认 `true`）→ 保存；存在 `pending_recovery.json` 时默认阻断保存（支持 `allow_dirty_save`） |
+| `d_diag` | 统一诊断面板：`mode`（`all` \| `online` \| `plc_web` \| `audit`）。聚合 (1) TIA 上游在线状态（已连接时）；(2) 可选 PLC Web API `https://<plc_ip>/api/jsonrpc`（显式传 `plc_ip` 才调用，支持 `username`/`password`/`allow_insecure_tls`/`buffer_count`/`language`，并扩展 `read_vars` 按符号直读优化 DB 变量、`browse_var` 浏览与 `include_alarms` 查报警）；(3) `pending_recovery.json` 与 `runtime/d.log` 审计尾部及 `usageSummary`（`audit_limit`、`audit_event`）。无需先 `d_connect` |
 
 `d_call` 是全功能的保证，B 维持默认 **`lite` 档（65 个可见工具）**：不在 lite 档的绝大多数 L2 工具会通过 B 的 `CallTool` 转发；但 B 源码 `McpServer.ToolBridge.cs` 会拒绝经 `CallTool` 转发 `InvokeObject`/`InvokeService(..., allowWrite: true)`，且编译门始终使用 `lite` 档内置的 `CompileAndDiagnosePlc`。
 
@@ -72,14 +78,23 @@ D 把会话与事务护栏收进代码：切上游自动断开上一个受管会
   2. 删前用 `ExportBlock` 导出 XML 备份至 `runtime/outbox/<stamp>_<slug>_backup/` 并校验 `<Document` 与 `sha256`；写入后用 `CompileAndDiagnosePlc` 验收；失败按 `on_compile_error`（默认 `rollback`）清残片并用备份 XML `ImportBlock` 恢复原组（组不存在先 `CreatePlcBlockGroup`，仍失败则退回根目录 `restored_to_root`）。
   3. 若连回滚都失败或中途失锁，落盘 `runtime/pending_recovery.json`（含 `manualRecovery` 指引），自动阻断 `d_save` 与 `d_finish`，直到同块重新写通自动清理、或人工恢复后传 `clear_pending_recovery: true`。
 - **端口 8000 精确区分（`probePort8000`）**：`HttpUpstream` 启动前做 600ms TCP + `netsh excludedportrange` + `Win32_Process`/`netstat` + 无副作用 `POST /mcp` 指纹探测，区分 `free` / `excluded_by_os` / `own_managed` / `own_orphan` / `foreign_mcp` / `foreign_non_mcp`。非 MCP 占用或系统保留端口 `<2s` 早失败；外部 MCP 默认 fail-closed 拒接管，仅配置 `adoptExternal: true` 时接管（标 `external: true`，断开与清理时绝不 `killTree`）。
+- **只读模式与安全护栏（`lib/safety.js` + `lib/prompts.js`）**：
+  - 传入 `--read-only`、设 `D_READ_ONLY=1` 或在配置中设 `readOnly: true` 时，`tools/list` 隐藏 6 个写入工具（仅暴露 10 个只读工具），`d_call` 按分级表+`CallTool` 递归解包硬拒绝一切变更操作，并向 B 传播 `--read-only` 与 `TIA_MCP_READ_ONLY=1`。
+  - 支持 `OUTCOME_UNKNOWN` 禁重放：写透传遇超时或断连立刻中止重试（哪怕传入 `retries > 0`），返回 `outcome_unknown: true, retry_prohibited: true`，强制先查现状。
+  - 危险导出路径拦截（盘符根、`Windows`、`Program Files`、TIA 安装目录、`..` 穿越）与 `diskVerification` 导出落盘校验。
+  - 暴露 4 个标准 MCP Workflow Prompts（`tia_audit_project`、`tia_safe_edit_block`、`tia_block_impact`、`tia_diagnose_plc`）。
 - **审计日志** `runtime/d.log`：每行 JSON 记录调用、锁失能、回 fallback 与恢复状态；超 5MB 自动轮转 `d.log.1`。
 
 ## 配置（`d.config.json`）
 
 - `defaultVersion` — B 的默认运行时版本（`"20"` / `"21"`）
+- `readOnly`（可选）— 布尔值；设 `true`（或 `D_READ_ONLY=1` / `--read-only`）启动网关只读巡检模式
+- `presets`（可选）— `{ "project_file_path": "...", "plc": "...", "export_dir": "..." }`：将 `project_file_path` / `plc` 从工具 schema 中移除并由网关硬注入，传入冲突值按 `preset_violation: true` 拒绝
+- `limits.maxItemChars`（可选）— 响应单文件字符上限（默认 `120000`，亦可用 `D_MAX_ITEM_CHARS` 覆盖），超限整项省略且不返回 `content_hash`
 - `upstreams.a` — HTTP 端口 8000 与 `spawn` 配置；可选 `"adoptExternal": true`（接管已有外部 MCP A）或 `"reclaimOrphan": true`
 - `upstreams.b.byVersion` — 按版本选 `runtime/v20` 或 `runtime/v21`（保持默认 `lite` 模式，不传 `--profile full`）
 - `upstreams.c.installed` — 装好 V21 + C 之后改成 `true`，命令为 `TiaMcpServer`
+- `preferences`（可选）— `{ "preferredLanguage": "LAD|SCL", "preferredBlock": "MAIN|FB_FC", "note": "..." }`，启动时动态注入 `d_connect` / `d_write_block` 的 `tools/list` 描述，便于不读 Skills 的宿主遵循工程规范
 
 `runtime/node.exe` 为随包携带的 Node 22，宿主不需要系统装 Node。可通过环境变量 `D_GATEWAY_CONFIG` 与 `D_RUNTIME_DIR` 覆盖配置与运行期目录（便于测试隔离）。
 

@@ -27,10 +27,13 @@ const {
 const { probePort8000 } = require('./upstreams');
 
 const LOCAL_PROBE_TTL_MS = 60 * 1000;
+const DEFAULT_CONNECT_RETRY_ATTEMPTS = 3;
+const DEFAULT_CONNECT_RETRY_DELAY_MS = 1500;
 const B_INFRA_ERR_RE =
   /可执行文件不存在|ENOENT|未配置启动命令|启动失败|进程退出|提前退出|超时|timed?\s*out|Could not find|Could not load|FileNotFoundException|Siemens\.Engineering|BadImageFormat|不支持 TIA 版本|version mismatch|未找到.*(?:exe|dll|程序集)/i;
 const B_NON_FALLBACK_RE =
   /另一个网关实例|抢锁失败|active\.lock|权限|access is denied|denied|拒绝|already open|已打开|Project file not found|Invalid project file extension/i;
+const CONNECT_BUSY_RE = /TargetInvocationException|attach_portal.*未返回|正在切换工程/i;
 
 let cachedOsProbe = null;
 let probeLocalTiaMock = null;
@@ -356,8 +359,187 @@ function isBInfraFallbackError(errOrMsg, stage) {
   return B_INFRA_ERR_RE.test(msg);
 }
 
+function isTransientConnectBusyError(errOrMsg) {
+  const msg = String((errOrMsg && errOrMsg.message) || errOrMsg || '');
+  if (!msg) return false;
+  if (B_NON_FALLBACK_RE.test(msg)) return false;
+  return CONNECT_BUSY_RE.test(msg);
+}
+
+function formatBusyRetryHint(msg, attempts) {
+  const text = String(msg || '');
+  if (!isTransientConnectBusyError(text) || /已自动重试/.test(text)) return text;
+  return `${text}（TIA Portal 可能正在编译、保存或弹出对话框，也可能上一次 Openness 会话刚断开；已自动重试 ${attempts} 次，请等待 10–30 秒后重试）`;
+}
+
 function isLockContentionMessage(msg) {
   return /另一个网关实例|抢锁失败|active\.lock/.test(String(msg || ''));
+}
+
+function execFileSafe(cmd, args, timeoutMs = 1500) {
+  return new Promise((resolve) => {
+    try {
+      execFile(
+        cmd,
+        args,
+        { windowsHide: true, timeout: timeoutMs, maxBuffer: 1024 * 1024, encoding: 'utf8' },
+        (error, stdout, stderr) => {
+          resolve({
+            ok: !error,
+            stdout: stdout || '',
+            stderr: stderr || '',
+            error: error ? error.message : null,
+          });
+        }
+      );
+    } catch (e) {
+      resolve({ ok: false, stdout: '', stderr: '', error: e.message });
+    }
+  });
+}
+
+function collectUpstreamExecutablePaths(upstreams, existsFn) {
+  const seen = new Set();
+  const out = [];
+  const add = (p) => {
+    if (!p) return;
+    const resolved = resolvePath(p);
+    if (!resolved) return;
+    const key = IS_WINDOWS ? resolved.toLowerCase() : resolved;
+    if (seen.has(key)) return;
+    seen.add(key);
+    if (existsFn(resolved)) out.push(resolved);
+  };
+  if (upstreams && typeof upstreams.get === 'function') {
+    const a = upstreams.get('a');
+    if (a && a.cfg && a.cfg.spawn && a.cfg.spawn.command) add(a.cfg.spawn.command);
+    const b = upstreams.get('b');
+    if (b && b.cfg) {
+      if (b.cfg.byVersion && typeof b.cfg.byVersion === 'object') {
+        for (const v of Object.values(b.cfg.byVersion)) {
+          if (v && v.command) add(v.command);
+        }
+      }
+      if (b.cfg.command) add(b.cfg.command);
+    }
+  }
+  return out;
+}
+
+/**
+ * 检查交付目录文件的 Windows Low 完整性级别（会触发 0x80131515 / 0xE0434352）
+ * 以及已装 TIA 版本 PublicAPI 下 Siemens.Engineering*.dll 实体存在性。
+ */
+async function checkIntegrityAndAssemblies(upstreams, localProbe, opts = {}) {
+  const isWin = opts.platform ? opts.platform === 'win32' : IS_WINDOWS;
+  const runCmd = typeof opts._runCmd === 'function' ? opts._runCmd : execFileSafe;
+  const existsFn = typeof opts._existsSync === 'function' ? opts._existsSync : fs.existsSync;
+  const fixes = [];
+
+  const exePaths = collectUpstreamExecutablePaths(upstreams, existsFn);
+  const lowIntegrityFiles = [];
+  const motwFiles = [];
+
+  if (isWin && exePaths.length > 0) {
+    const icaclsResults = await Promise.all(
+      exePaths.map(async (p) => {
+        const res = await runCmd('icacls', [p], 1500);
+        let hasMotw = false;
+        try {
+          hasMotw = Boolean(existsFn(`${p}:Zone.Identifier`));
+        } catch {}
+        return { p, res, hasMotw };
+      })
+    );
+    for (const { p, res, hasMotw } of icaclsResults) {
+      const output = `${(res && res.stdout) || ''}\n${(res && res.stderr) || ''}`;
+      if (/Low Mandatory Level|低强制级别/i.test(output)) {
+        lowIntegrityFiles.push(p);
+      }
+      if (hasMotw) {
+        motwFiles.push(p);
+      }
+    }
+  }
+
+  let integrityDetail;
+  if (lowIntegrityFiles.length > 0) {
+    const sampleDir = path.dirname(lowIntegrityFiles[0]);
+    const pkgRoot = path.resolve(__dirname, '..', '..');
+    const fixDir = lowIntegrityFiles[0].toLowerCase().startsWith(pkgRoot.toLowerCase()) ? pkgRoot : sampleDir;
+    integrityDetail = `检测到 Low 完整性级别文件（${lowIntegrityFiles.join(', ')}），.NET 将拒绝加载 Openness 程序集（0x80131515 / 0xE0434352）`;
+    fixes.push(
+      `检测到 Low 完整性级别，请在 PowerShell 执行：\n` +
+        `  icacls "${fixDir}" /grant "$env:USERNAME:(OI)(CI)F" /T /C\n` +
+        `  icacls "${fixDir}" /setintegritylevel "(OI)(CI)Medium" /T /C`
+    );
+  } else if (motwFiles.length > 0) {
+    integrityDetail = `完整性级别正常（非 Low），但存在 Zone.Identifier 标记：${motwFiles.join(', ')}`;
+  } else if (!isWin || exePaths.length === 0) {
+    integrityDetail = '跳过（非 Windows 或无已落盘上游可执行文件）';
+  } else {
+    integrityDetail = `文件完整性级别正常（已核验 ${exePaths.length} 个可执行文件，非 Low 沙箱隔离）`;
+  }
+
+  const integrityCheck = {
+    name: 'integrity-level',
+    ok: lowIntegrityFiles.length === 0,
+    checked: isWin && exePaths.length > 0,
+    lowIntegrityFiles,
+    motwFiles,
+    detail: integrityDetail,
+  };
+
+  const installedList = Array.isArray(localProbe && localProbe.installed) ? localProbe.installed : [];
+  const withPath = installedList.filter((item) => item && typeof item.path === 'string' && item.path.trim());
+  let assembliesCheck;
+  if (withPath.length === 0) {
+    assembliesCheck = {
+      name: 'openness-assemblies',
+      ok: true,
+      checked: false,
+      versions: [],
+      detail: '探测结果未含安装路径，跳过程序集实体检查',
+    };
+  } else {
+    const versions = [];
+    for (const item of withPath) {
+      const major = item.major;
+      const versionLabel = item.version || `V${major}`;
+      const base = item.path.trim();
+      const candidates = [
+        path.join(base, 'PublicAPI', `V${major}`, 'Siemens.Engineering.dll'),
+        path.join(base, 'PublicAPI', `V${major}`, 'net48', 'Siemens.Engineering.dll'),
+        path.join(base, 'PublicAPI', `V${major}`, 'net48', 'Siemens.Engineering.Base.dll'),
+      ];
+      const found = candidates.find((c) => existsFn(c)) || null;
+      versions.push({ version: versionLabel, major, found, candidates, ok: Boolean(found) });
+    }
+    const missing = versions.filter((v) => !v.ok);
+    if (missing.length > 0) {
+      const missLabels = missing.map((m) => m.version).join(', ');
+      assembliesCheck = {
+        name: 'openness-assemblies',
+        ok: false,
+        checked: true,
+        versions,
+        detail: `${missLabels} 缺少 Openness 程序集（Siemens.Engineering.dll / Base.dll）`,
+      };
+      fixes.push(
+        `请核查 TIA PublicAPI 目录是否完整：${missing.map((m) => `${m.version}: ${m.candidates.join(' | ')}`).join('；')}`
+      );
+    } else {
+      assembliesCheck = {
+        name: 'openness-assemblies',
+        ok: true,
+        checked: true,
+        versions,
+        detail: versions.map((v) => `${v.version}: ${path.basename(v.found)}`).join(', '),
+      };
+    }
+  }
+
+  return { integrityCheck, assembliesCheck, fixes };
 }
 
 function createConnectHandlers(ctx) {
@@ -376,6 +558,18 @@ function createConnectHandlers(ctx) {
   const audit = typeof ctx.audit === 'function' ? ctx.audit : () => {};
   const readPendingRecovery = typeof ctx.readPendingRecovery === 'function' ? ctx.readPendingRecovery : () => null;
   const clearPendingRecovery = typeof ctx.clearPendingRecovery === 'function' ? ctx.clearPendingRecovery : null;
+  const connectRetryAttempts =
+    Number.isInteger(ctx.connectRetryAttempts) && ctx.connectRetryAttempts >= 1
+      ? ctx.connectRetryAttempts
+      : DEFAULT_CONNECT_RETRY_ATTEMPTS;
+  const connectRetryDelayMs =
+    Number.isFinite(ctx.connectRetryDelayMs) && ctx.connectRetryDelayMs >= 0
+      ? ctx.connectRetryDelayMs
+      : DEFAULT_CONNECT_RETRY_DELAY_MS;
+  const runIntegrityAndAssemblies =
+    typeof ctx.checkIntegrityAndAssemblies === 'function'
+      ? ctx.checkIntegrityAndAssemblies
+      : checkIntegrityAndAssemblies;
   const runLocalProbe = (refresh) =>
     typeof ctx.probeLocalTia === 'function'
       ? ctx.probeLocalTia(upstreams, { refresh })
@@ -516,6 +710,12 @@ function createConnectHandlers(ctx) {
       detail: cCfg && cCfg.cfg.installed ? '已启用' : '未安装（需 TIA V21 + dotnet tool install -g TiaMcpServer）',
     });
 
+    const secChecks = await runIntegrityAndAssemblies(upstreams, local);
+    report.checks.push(secChecks.integrityCheck, secChecks.assembliesCheck);
+    if (Array.isArray(secChecks.fixes) && secChecks.fixes.length > 0) {
+      report.fixes.push(...secChecks.fixes);
+    }
+
     if (deep && upA) {
       if (lockConflict) {
         report.checks.push({ name: 'deep-upstream-a', ok: false, detail: `跳过深探：${lockConflict}` });
@@ -600,23 +800,45 @@ function createConnectHandlers(ctx) {
     }
     notifyStage('connect');
 
-    let connectRes;
-    try {
-      connectRes = await up.callTool('Connect', {}, 600000);
-    } catch (e) {
+    let connectRes = null;
+    let connectErr = null;
+    let connectAttempts = 0;
+    for (let attempt = 1; attempt <= connectRetryAttempts; attempt++) {
+      connectAttempts = attempt;
+      connectErr = null;
+      connectRes = null;
+      try {
+        connectRes = await up.callTool('Connect', {}, 600000);
+      } catch (e) {
+        connectErr = e.message || String(e);
+      }
+      const failMsg = connectErr || (isToolFailure(connectRes) ? textOf(connectRes) : '');
+      if (!failMsg) break;
+      if (!isTransientConnectBusyError(failMsg) || attempt >= connectRetryAttempts) break;
+      log(
+        `B Connect 遇瞬时 TIA 忙（第 ${attempt}/${connectRetryAttempts} 次）：${failMsg.slice(0, 120)}，${connectRetryDelayMs}ms 后重试`
+      );
+      if (connectRetryDelayMs > 0) await new Promise((r) => setTimeout(r, connectRetryDelayMs));
+    }
+
+    if (connectErr) {
+      const msgWithHint = formatBusyRetryHint(connectErr, connectAttempts);
       return {
         ok: false,
         stage: 'connect',
-        connect: e.message,
+        connect: msgWithHint,
+        connectAttempts,
         ...(warnings.length ? { warnings } : {}),
-        opened: { via: 'none', ok: false, detail: `Connect 异常：${e.message}` },
+        opened: { via: 'none', ok: false, detail: `Connect 异常：${msgWithHint}` },
       };
     }
 
+    const rawConnectText = textOf(connectRes).slice(0, 2000);
     const out = {
       ok: false,
       stage: 'connect',
-      connect: textOf(connectRes).slice(0, 2000),
+      connect: isToolFailure(connectRes) ? formatBusyRetryHint(rawConnectText, connectAttempts) : rawConnectText,
+      ...(connectAttempts > 1 ? { connectAttempts } : {}),
       ...(warnings.length ? { warnings } : {}),
       opened: null,
     };
@@ -740,8 +962,37 @@ function createConnectHandlers(ctx) {
       const a = { version: `V${major}` };
       if (args.project_file_path) a.project_file_path = args.project_file_path;
       if (args.plc_name) a.plc_name = args.plc_name;
-      const res = await up.callTool('connect_tia', a, 600000);
-      detail = { ok: !isToolFailure(res), via: 'connect_tia', detail: textOf(res).slice(0, 4000) };
+      let res = null;
+      let callErr = null;
+      let attempts = 0;
+      for (let attempt = 1; attempt <= connectRetryAttempts; attempt++) {
+        attempts = attempt;
+        callErr = null;
+        res = null;
+        try {
+          res = await up.callTool('connect_tia', a, 600000);
+        } catch (e) {
+          callErr = e.message || String(e);
+        }
+        const failMsg = callErr || (isToolFailure(res) ? textOf(res) : '');
+        if (!failMsg) break;
+        if (!isTransientConnectBusyError(failMsg) || attempt >= connectRetryAttempts) break;
+        log(
+          `A connect_tia 遇瞬时 TIA 忙（第 ${attempt}/${connectRetryAttempts} 次）：${failMsg.slice(0, 120)}，${connectRetryDelayMs}ms 后重试`
+        );
+        if (connectRetryDelayMs > 0) await new Promise((r) => setTimeout(r, connectRetryDelayMs));
+      }
+      if (callErr) {
+        throw new Error(formatBusyRetryHint(callErr, attempts));
+      }
+      const resOk = !isToolFailure(res);
+      const rawDetail = textOf(res).slice(0, 4000);
+      detail = {
+        ok: resOk,
+        via: 'connect_tia',
+        detail: resOk ? rawDetail : formatBusyRetryHint(rawDetail, attempts),
+        ...(attempts > 1 ? { connectAttempts: attempts } : {}),
+      };
     } else if (target === 'b') {
       detail = await connectB(up, args.project_file_path, { onStage: setStage, plcName: args.plc_name });
     } else {
@@ -928,6 +1179,8 @@ module.exports = {
   resolveAutoVersion,
   routeCandidates,
   isBInfraFallbackError,
+  isTransientConnectBusyError,
+  checkIntegrityAndAssemblies,
   setProbeLocalTiaMock,
   resetProbeLocalTiaCache,
 };

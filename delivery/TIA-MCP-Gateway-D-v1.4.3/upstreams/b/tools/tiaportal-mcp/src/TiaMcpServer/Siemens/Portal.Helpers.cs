@@ -592,85 +592,30 @@ namespace TiaMcpServer.Siemens
         /// <summary>
         /// Subscribes a password handler to the OnlineLegitimation event so a protected CPU
         /// can be authenticated during GoOnline / Download. Returns an IDisposable that
-        internal static SecureString? CreateSecureString(string? secret)
-        {
-            if (string.IsNullOrEmpty(secret))
-                return null;
-            var secure = new SecureString();
-            foreach (var c in secret!) secure.AppendChar(c);
-            secure.MakeReadOnly();
-            return secure;
-        }
-
-        /// <summary>
-        /// Subscribes to the OnlineLegitimation event so a password-protected CPU or TLS verification prompt
-        /// receives its credentials / Trusted selection during GoOnline / DownloadToPlc. The returned scope
         /// unsubscribes when disposed; callers MUST dispose to avoid handler leaks.
+        /// Returns null when no password is provided or the configuration object is not a
+        /// ConnectionConfiguration (no event to hook).
         /// </summary>
-        private static IDisposable? AttachPasswordHandler(object? configuration, string? password, bool trustTls = true)
+        private static IDisposable? AttachPasswordHandler(object? configuration, string? password)
         {
-            if (configuration is not ConnectionConfiguration conn)
-                return null;
-
-            bool hasPassword = !string.IsNullOrEmpty(password);
-            if (!hasPassword && !trustTls)
+            if (string.IsNullOrEmpty(password) || configuration is not ConnectionConfiguration conn)
                 return null;
 
             // Build the SecureString once. The same instance can be reused across multiple
             // legitimation prompts within the same call (e.g., read-then-write access).
-            SecureString? secure = CreateSecureString(password);
+            var secure = new SecureString();
+            foreach (var c in password!) secure.AppendChar(c);
+            secure.MakeReadOnly();
 
             OnlineConfigurationDelegate handler = (cfg) =>
             {
-                if (secure != null && cfg is OnlinePasswordConfiguration pwdCfg)
+                if (cfg is OnlinePasswordConfiguration pwdCfg)
                 {
                     pwdCfg.SetPassword(secure);
                 }
-                else if (cfg is OnlineAuthenticationConfiguration authCfg)
-                {
-                    var creds = authCfg.OnlineCredentials;
-                    if (creds != null)
-                    {
-                        if (secure != null)
-                        {
-                            creds.Type = UserType.PasswordOnly;
-                            creds.SetPassword(secure);
-                        }
-                        else
-                        {
-                            try { creds.Type = UserType.AnonymousUser; } catch { }
-                        }
-                    }
-                }
-                else if (trustTls && cfg is TlsVerificationConfiguration tlsCfg)
-                {
-                    tlsCfg.CurrentSelection = TlsVerificationConfigurationSelection.Trusted;
-                }
             };
             conn.OnlineLegitimation += handler;
-            return new HandlerScope(() =>
-            {
-                try { conn.OnlineLegitimation -= handler; }
-                finally { secure?.Dispose(); }
-            });
-        }
-
-        private static bool TryEnableLegacyCommunication(object? configuration)
-        {
-            if (configuration is not ConnectionConfiguration conn)
-                return false;
-
-            try
-            {
-                if (conn.EnableLegacyCommunication)
-                    return false;
-                conn.EnableLegacyCommunication = true;
-                return conn.EnableLegacyCommunication;
-            }
-            catch
-            {
-                return false;
-            }
+            return new HandlerScope(() => conn.OnlineLegitimation -= handler);
         }
 
         private sealed class HandlerScope : IDisposable
@@ -1228,13 +1173,15 @@ namespace TiaMcpServer.Siemens
                 }
                 // "Software units/<unit>/..." starts in that unit's own block group (#55). Only when the
                 // unit exists: a plain group that happens to be called "Software units" still resolves below.
-                else if (groupNames.Length > 1 && IsSoftwareUnitsSegment(groupNames[0]))
+                // Checked after the root label too: GetBlocksWithHierarchy lists the units under the root node
+                // (#61), so a path built from that tree reads "Program blocks/Software units/<unit>/...".
+                if (groupNames.Length > startIndex + 1 && IsSoftwareUnitsSegment(groupNames[startIndex]))
                 {
-                    var unit = GetPlcUnits(plcSoftware, out _).FirstOrDefault(u => u.Name.Equals(groupNames[1], StringComparison.OrdinalIgnoreCase));
+                    var unit = GetPlcUnits(plcSoftware, out _).FirstOrDefault(u => u.Name.Equals(groupNames[startIndex + 1], StringComparison.OrdinalIgnoreCase));
                     if (unit?.BlockGroup != null)
                     {
                         currentGroup = unit.BlockGroup;
-                        startIndex = 2;
+                        startIndex += 2;
                     }
                 }
 
@@ -1475,7 +1422,20 @@ namespace TiaMcpServer.Siemens
 
                 PlcTypeGroup? currentGroup = plcSoftware.TypeGroup;
 
-                foreach (var groupName in groupNames)
+                // "Software units/<unit>/..." starts in that unit's own type group (#62), same rule as blocks (#55):
+                // only when the unit exists, so a plain group called "Software units" still resolves below.
+                var startIndex = 0;
+                if (groupNames.Length > 1 && IsSoftwareUnitsSegment(groupNames[0]))
+                {
+                    var unit = GetPlcUnits(plcSoftware, out _).FirstOrDefault(u => u.Name.Equals(groupNames[1], StringComparison.OrdinalIgnoreCase));
+                    if (unit?.TypeGroup != null)
+                    {
+                        currentGroup = unit.TypeGroup;
+                        startIndex = 2;
+                    }
+                }
+
+                foreach (var groupName in groupNames.Skip(startIndex))
                 {
                     currentGroup = currentGroup.Groups.FirstOrDefault(g => g.Name.Equals(groupName, StringComparison.OrdinalIgnoreCase));
 

@@ -52,11 +52,15 @@
     <!-- 工具安全表：annotations、Openness 串行闸、CallTool 拒绝名单都从这一张表来。
          判错了什么都不会崩 —— 宿主只是不再在下载前问一句，或者两个调用在博途句柄上交错。 -->
     <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\ToolSafety.cs" Link="ToolSafety.cs" />
+    <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\ReadOnlyPolicy.cs" Link="ReadOnlyPolicy.cs" />
     <!-- CallTool 的绑定与调用：异步工具曾被序列化成 Task 对象，带注入参数的工具曾永远报缺参。 -->
     <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\ReflectiveToolInvoker.cs" Link="ReflectiveToolInvoker.cs" />
     <!-- HTTP 传输：按 id 路由响应（超时后孤儿读线程吞掉下一条响应的那个 bug）+ 安全判定。 -->
     <Compile Include="..\..\src\TiaMcpServer\JsonRpcResponseRouter.cs" Link="JsonRpcResponseRouter.cs" />
     <Compile Include="..\..\src\TiaMcpServer\HttpSecurity.cs" Link="HttpSecurity.cs" />
+    <!-- HTTP 请求体解码：Content-Type 无 charset 时曾退回 Encoding.Default（中文系统 GBK），
+         UTF-8 入参被解坏（U+00A0 → 聽），全 ASCII 路径正常所以一直没被发现。 -->
+    <Compile Include="..\..\src\TiaMcpServer\HttpBodyEncoding.cs" Link="HttpBodyEncoding.cs" />
     <!-- 下载对话框的应答表：答案必须是手册里该提示枚举的成员，否则设不进去、下载无声失败；
          「取消正在进行的测试/调试功能」必须是显式选择。 -->
     <Compile Include="..\..\src\TiaMcpServer\Siemens\DownloadPromptPolicy.cs" Link="DownloadPromptPolicy.cs" />
@@ -69,5 +73,14 @@
     <Compile Include="..\..\src\TiaMcpServer\Siemens\EverydayEditSpec.cs" Link="EverydayEditSpec.cs" />
     <!-- #54：Unified 离散报警写入前的预检（触发变量类型 / 位宽 / 同位冲突 / 报警类别）。 -->
     <Compile Include="..\..\src\TiaMcpServer\Siemens\HmiDiscreteAlarmSpec.cs" Link="HmiDiscreteAlarmSpec.cs" />
+    <!-- 2.7.9：#60 交叉引用整理（中途异常要标残缺）、#63 导出被拒的结构化上下文、#57 经典 HMI 变量表绝对地址。 -->
+    <Compile Include="..\..\src\TiaMcpServer\Siemens\CrossReferenceFlattener.cs" Link="CrossReferenceFlattener.cs" />
+    <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\CrossReferenceEntry.cs" Link="CrossReferenceEntry.cs" />
+    <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\ExportErrorContext.cs" Link="ExportErrorContext.cs" />
+    <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\ClassicHmiTagTableXmlBuilder.cs" Link="ClassicHmiTagTableXmlBuilder.cs" />
+    <!-- 2.7.10：#62 类型字段投影、绝对地址的 PLC-HMI 同步自检（包构建器 + 画面构建器都零依赖）。 -->
+    <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\TypeMemberReader.cs" Link="TypeMemberReader.cs" />
+    <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\ClassicHmiMinimalPackageBuilder.cs" Link="ClassicHmiMinimalPackageBuilder.cs" />
+    <Compile Include="..\..\src\TiaMcpServer\ModelContextProtocol\ClassicHmiScreenXmlBuilder.cs" Link="ClassicHmiScreenXmlBuilder.cs" />
   </ItemGroup>
 </Project>

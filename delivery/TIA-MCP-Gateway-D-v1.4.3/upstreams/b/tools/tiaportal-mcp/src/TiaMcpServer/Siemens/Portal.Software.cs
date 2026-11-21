@@ -172,6 +172,14 @@ namespace TiaMcpServer.Siemens
             var result = new List<string>();
             var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
             CollectTagTableNames(group, "", result, visited, diagnostics);
+            // #68: the software units' tag tables, as "Software units/<unit>/<table>" (ExportPlcTagTable takes that path).
+            var units = GetPlcUnitsOrFailure(plc, out var unitFailure);
+            foreach (var unit in units)
+            {
+                var unitGroup = ResolvePlcTagTableGroup(unit);
+                if (unitGroup != null) CollectTagTableNames(unitGroup, $"{SoftwareUnitsRoot}/{unit.Name}", result, visited);
+            }
+            diagnostics.SoftwareUnitsFailure = unitFailure;
             diagnostics.TablesFound = result.Count;
             return result;
         }
@@ -189,10 +197,21 @@ namespace TiaMcpServer.Siemens
             var plc = GetPlcSoftware(softwarePath);
             if (plc == null) { error = $"PLC software not found at '{softwarePath}'"; return false; }
 
-            var group = ResolvePlcTagTableGroup(plc);
+            object? group;
+            var wanted = (tagTableName ?? string.Empty).Replace('\\', '/').Trim('/');
+            // #68: "Software units/<unit>/<table>" is looked up inside that unit only.
+            var unitScoped = ResolveUnitScopedPath(plc, wanted, "ExportPlcTagTable");
+            if (unitScoped != null)
+            {
+                group = ResolvePlcTagTableGroup(unitScoped.Value.Unit);
+                wanted = unitScoped.Value.Remainder;
+            }
+            else
+            {
+                group = ResolvePlcTagTableGroup(plc);
+            }
             if (group == null) { error = $"tag table group not found on '{softwarePath}'"; return false; }
 
-            var wanted = (tagTableName ?? string.Empty).Replace('\\', '/').Trim('/');
             var visited = new HashSet<object>(ReferenceEqualityComparer.Instance);
             var table = FindTagTable(group, "", wanted, visited);
             if (table == null)
@@ -230,6 +249,8 @@ namespace TiaMcpServer.Siemens
             public string? TagTablesPropertyError { get; set; }
             public int GroupsVisited { get; set; }
             public int TablesFound { get; set; }
+            /// <summary>Set when the software units could not be read: the list then covers the PLC root only.</summary>
+            public string? SoftwareUnitsFailure { get; set; }
             public List<string> Notes { get; } = new List<string>();
         }
 
@@ -6582,8 +6603,19 @@ namespace TiaMcpServer.Siemens
             return current;
         }
 
+        /// <summary>
+        /// Why the last <see cref="GetCrossReferences"/> result is partial (issue #60); null = the walk completed.
+        /// Reset at the start of every call, so read it right after the call returns.
+        /// </summary>
+        public string? LastCrossReferenceTruncation { get; private set; }
+
+        /// <summary>Hierarchy paths of the branches the last <see cref="GetCrossReferences"/> could not read (empty = none).</summary>
+        public IReadOnlyList<string> LastCrossReferenceUnreadBranches { get; private set; } = Array.Empty<string>();
+
         public List<ModelContextProtocol.CrossReferenceEntry>? GetCrossReferences(string softwarePath, string objectPath, string objectKind = "Block", string filter = "AllObjects")
         {
+            LastCrossReferenceTruncation = null;
+            LastCrossReferenceUnreadBranches = Array.Empty<string>();
             if (IsProjectNull()) return null;
 
             object? target = null;
@@ -6604,7 +6636,10 @@ namespace TiaMcpServer.Siemens
             var result = TryInvokeGetCrossReferences(crossReferenceService, filter);
             if (result == null) return null;
 
-            return TryFlattenCrossReferenceResult(result, objectPath);
+            var items = CrossReferenceFlattener.Flatten(result, objectPath, out var truncation, out var unread);
+            LastCrossReferenceTruncation = truncation;
+            LastCrossReferenceUnreadBranches = unread;
+            return items;
         }
 
         private static object? TryGetServiceByTypeSuffix(object target, string serviceTypeNameSuffix)
@@ -6648,69 +6683,6 @@ namespace TiaMcpServer.Siemens
             {
                 return null;
             }
-        }
-
-        private static List<ModelContextProtocol.CrossReferenceEntry> TryFlattenCrossReferenceResult(object crossReferenceResult, string sourcePathFallback)
-        {
-            var items = new List<ModelContextProtocol.CrossReferenceEntry>();
-
-            try
-            {
-                var sources = crossReferenceResult.GetType().GetProperty("Sources")?.GetValue(crossReferenceResult) as IEnumerable;
-                if (sources == null) return items;
-
-                foreach (var src in sources)
-                {
-                    if (src == null) continue;
-                    var srcName = src.GetType().GetProperty("Name")?.GetValue(src)?.ToString();
-                    var srcPath = src.GetType().GetProperty("Path")?.GetValue(src)?.ToString() ?? sourcePathFallback;
-
-                    var refs = src.GetType().GetProperty("References")?.GetValue(src) as IEnumerable;
-                    if (refs == null) continue;
-
-                    foreach (var rf in refs)
-                    {
-                        if (rf == null) continue;
-                        var refName = rf.GetType().GetProperty("Name")?.GetValue(rf)?.ToString();
-                        var refPath = rf.GetType().GetProperty("Path")?.GetValue(rf)?.ToString();
-
-                        var locations = rf.GetType().GetProperty("Locations")?.GetValue(rf) as IEnumerable;
-                        if (locations == null)
-                        {
-                            items.Add(new ModelContextProtocol.CrossReferenceEntry
-                            {
-                                SourceName = srcName,
-                                SourcePath = srcPath,
-                                ReferenceName = refName,
-                                ReferencePath = refPath
-                            });
-                            continue;
-                        }
-
-                        foreach (var loc in locations)
-                        {
-                            if (loc == null) continue;
-                            items.Add(new ModelContextProtocol.CrossReferenceEntry
-                            {
-                                SourceName = srcName,
-                                SourcePath = srcPath,
-                                ReferenceName = refName,
-                                ReferencePath = refPath,
-                                LocationName = loc.GetType().GetProperty("Name")?.GetValue(loc)?.ToString(),
-                                ReferenceLocation = loc.GetType().GetProperty("ReferenceLocation")?.GetValue(loc)?.ToString(),
-                                ReferenceType = loc.GetType().GetProperty("ReferenceType")?.GetValue(loc)?.ToString(),
-                                Access = loc.GetType().GetProperty("Access")?.GetValue(loc)?.ToString()
-                            });
-                        }
-                    }
-                }
-            }
-            catch
-            {
-                // best-effort
-            }
-
-            return items;
         }
 
         public List<string>? GetPlcExternalSources(string softwarePath)

@@ -138,7 +138,7 @@ namespace TiaMcpServer.ModelContextProtocol
             }
         }
 
-        [McpServerTool(Name = "GetBlocksWithHierarchy"), Description("[L2][PLC-Software]Get a list of all blocks with their group hierarchy from the plc software.")]
+        [McpServerTool(Name = "GetBlocksWithHierarchy"), Description("[L2][PLC-Software]Get a list of all blocks with their group hierarchy from the plc software, including the blocks inside software units: they appear under a top-level group 'Software units' with one group per unit, so a block path reads 'Software units/<unit>/<group>/<block>' (the form ExportBlock / GetBlockInfo accept). meta.scope says what was covered; meta.complete=false when the software units could not be read.")]
         public static ResponseBlocksWithHierarchy GetBlocksWithHierarchy(
         [Description("softwarePath: defines the path in the project structure to the plc software")] string softwarePath)
         {
@@ -148,14 +148,37 @@ namespace TiaMcpServer.ModelContextProtocol
                 if (rootGroup != null)
                 {
                     var hierarchy = Helper.BuildBlockHierarchy(rootGroup);
+
+                    // #61: "all blocks" must include the software units, which Openness keeps outside the root group.
+                    var units = Portal.GetSoftwareUnitBlockGroups(softwarePath, out var unitFailure);
+                    if (units.Count > 0)
+                    {
+                        var unitNodes = units.Select(u =>
+                        {
+                            var node = Helper.BuildBlockHierarchy(u.Group);
+                            node.Name = u.Name;
+                            return node;
+                        }).ToList();
+                        hierarchy.Groups = (hierarchy.Groups ?? Enumerable.Empty<BlockGroupInfo>())
+                            .Concat(new[] { new BlockGroupInfo { Name = TiaMcpServer.Siemens.Portal.SoftwareUnitsRoot, Blocks = new List<ResponseBlockInfo>(), Groups = unitNodes } })
+                            .ToList();
+                    }
+
                     return new ResponseBlocksWithHierarchy
                     {
-                        Message = $"Block hierarchy retrieved from '{softwarePath}'",
+                        Message = unitFailure == null
+                            ? $"Block hierarchy retrieved from '{softwarePath}' (PLC root and {units.Count} software unit(s))"
+                            : $"Block hierarchy retrieved from the PLC root of '{softwarePath}' only - the software units could not be read ({unitFailure}); the list is INCOMPLETE",
                         Root = hierarchy,
                         Meta = new JsonObject
                         {
                             ["timestamp"] = DateTime.Now,
-                            ["success"] = true
+                            ["success"] = unitFailure == null,
+                            ["complete"] = unitFailure == null,
+                            ["scope"] = unitFailure == null ? "plcRootAndSoftwareUnits" : "plcRootOnly",
+                            ["softwareUnitCount"] = units.Count,
+                            ["excludedScopes"] = unitFailure == null ? new JsonArray() : new JsonArray(TiaMcpServer.Siemens.Portal.SoftwareUnitsRoot),
+                            ["softwareUnitsFailure"] = unitFailure
                         }
                     };
                 }
@@ -220,13 +243,19 @@ namespace TiaMcpServer.ModelContextProtocol
                             Logger?.LogError(pex, "MCP ExportBlock failed for {SoftwarePath} {BlockPath} -> {ExportPath}",
                                 pex.Data?["softwarePath"], pex.Data?["blockPath"], pex.Data?["exportPath"]);
 
+                            msg += "\n" + ExportErrorContext.Line("export", "Block", softwarePath, blockPath, pex);
                             throw new McpException(msg, McpErrorCode.InternalError);
                         }
 
                     case TiaMcpServer.Siemens.PortalErrorCode.InvalidParams:
-                    case TiaMcpServer.Siemens.PortalErrorCode.InvalidState:
                         {
                             throw new McpException(pex.Message, McpErrorCode.InvalidParams);
+                        }
+
+                    case TiaMcpServer.Siemens.PortalErrorCode.InvalidState:
+                        {
+                            // e.g. inconsistent block: refused before Openness Export is called (issue #63 context).
+                            throw new McpException(pex.Message + "\n" + ExportErrorContext.Line("precheck", "Block", softwarePath, blockPath, pex), McpErrorCode.InvalidParams);
                         }
                 }
 
@@ -789,24 +818,48 @@ namespace TiaMcpServer.ModelContextProtocol
             };
         }
 
-        [McpServerTool(Name = "ExportBlocks"), Description("[L2][PLC-Software] Export all (or regexName-filtered) blocks to a directory as SimaticML XML. Pick the right tool: readable SCL/.s7dcl text → ExportBlocksAsDocuments; a single block → ExportBlock.")]
+        /// <summary>Scope of a bulk block export (#66): which unit, or the root and which units it left out.</summary>
+        internal static JsonObject WithExportScope(JsonObject meta, string softwarePath, string? softwareUnit)
+        {
+            if (!string.IsNullOrWhiteSpace(softwareUnit))
+            {
+                meta["scope"] = "softwareUnit";
+                meta["softwareUnit"] = softwareUnit!.Trim();
+                return meta;
+            }
+            meta["scope"] = "plcRoot";
+            var units = Portal.GetSoftwareUnitBlockGroups(softwarePath, out var failure);
+            if (units.Count > 0) meta["excludedSoftwareUnits"] = new JsonArray(units.Select(u => (JsonNode)JsonValue.Create(u.Name)!).ToArray());
+            if (failure != null) meta["softwareUnitsFailure"] = failure;
+            return meta;
+        }
+
+        internal static string ExportScopeText(string softwarePath, string? softwareUnit)
+        {
+            if (!string.IsNullOrWhiteSpace(softwareUnit)) return $" (software unit '{softwareUnit!.Trim()}' only)";
+            var units = Portal.GetSoftwareUnitBlockGroups(softwarePath, out _);
+            return units.Count == 0 ? "" : $" (PLC root only; {units.Count} software unit(s) not included: {string.Join(", ", units.Select(u => u.Name))} - pass softwareUnit to export one)";
+        }
+
+        [McpServerTool(Name = "ExportBlocks"), Description("[L2][PLC-Software] Export all (or regexName-filtered) blocks of the PLC root to a directory as SimaticML XML; softwareUnit exports exactly one software unit's blocks instead (nothing from the root or other units). Per-block failures are listed in Meta.failures. Pick the right tool: readable SCL/.s7dcl text → ExportBlocksAsDocuments; a single block → ExportBlock.")]
         public static async Task<ResponseExportBlocks> ExportBlocks(
             IMcpServer server,
             RequestContext<CallToolRequestParams> context,
             [Description("softwarePath: defines the path in the project structure to the plc software")] string softwarePath,
             [Description("exportPath: defines the path where to export the blocks")] string exportPath,
             [Description("regexName: defines the name or regular expression to find the block. Use empty string (default) to find all")] string regexName = "",
-            [Description("preservePath: preserves the path/structure of the plc software")] bool preservePath = false)
+            [Description("preservePath: preserves the path/structure of the plc software")] bool preservePath = false,
+            [Description("softwareUnit: export only this software unit's blocks (see GetBlocksWithHierarchy 'Software units'); empty = PLC root")] string softwareUnit = "")
         {
             var startTime = DateTime.Now;
             var progressToken = context.Params?.ProgressToken;
-            
+
             try
             {
                 // First, get the list of blocks to determine total count
-                Logger?.LogInformation($"Starting export of blocks from '{softwarePath}' to '{exportPath}'");
-                
-                var allBlocks = await Task.Run(() => Portal.GetBlocks(softwarePath, regexName));
+                Logger?.LogInformation($"Starting export of blocks from '{softwareUnit}' '{softwarePath}' to '{exportPath}'");
+
+                var allBlocks = await Task.Run(() => Portal.GetBlocksForExport(softwarePath, regexName, softwareUnit, "ExportBlocks"));
                 var totalBlocks = allBlocks?.Count ?? 0;
 
                 if (totalBlocks == 0)
@@ -824,16 +877,16 @@ namespace TiaMcpServer.ModelContextProtocol
                     
                     return new ResponseExportBlocks
                     {
-                        Message = $"No blocks found with regex '{regexName}' in '{softwarePath}'",
+                        Message = $"No blocks found with regex '{regexName}' in '{softwarePath}'" + ExportScopeText(softwarePath, softwareUnit),
                         Items = new List<ResponseBlockInfo>(),
-                        Meta = new JsonObject
+                        Meta = WithExportScope(new JsonObject
                         {
                             ["timestamp"] = DateTime.Now,
                             ["success"] = true,
                             ["totalBlocks"] = 0,
                             ["exportedBlocks"] = 0,
                             ["duration"] = (DateTime.Now - startTime).TotalSeconds
-                        }
+                        }, softwarePath, softwareUnit)
                     };
                 }
 
@@ -850,7 +903,7 @@ namespace TiaMcpServer.ModelContextProtocol
                 }
 
                 // Export blocks asynchronously
-                var exportedBlocks = await Task.Run(() => Portal.ExportBlocks(softwarePath, exportPath, regexName, preservePath));
+                var exportedBlocks = await Task.Run(() => Portal.ExportBlocks(softwarePath, exportPath, regexName, preservePath, softwareUnit));
 
                 // Build list of inconsistent (skipped) blocks for reporting
                 var inconsistentInfos = new List<ResponseBlockInfo>();
@@ -936,20 +989,27 @@ namespace TiaMcpServer.ModelContextProtocol
                     var duration = (DateTime.Now - startTime).TotalSeconds;
                     Logger?.LogInformation($"Export completed: {processedCount} blocks exported in {duration:F2} seconds");
 
+                    var failures = Portal.LastExportBlocksFailures;
+                    var meta = WithExportScope(new JsonObject
+                    {
+                        ["timestamp"] = DateTime.Now,
+                        ["success"] = failures.Count == 0,
+                        ["totalBlocks"] = totalBlocks,
+                        ["exportedBlocks"] = processedCount,
+                        ["inconsistentBlocks"] = inconsistentInfos.Count,
+                        ["failedBlocks"] = failures.Count,
+                        ["duration"] = duration
+                    }, softwarePath, softwareUnit);
+                    if (failures.Count > 0) meta["failures"] = new JsonArray(failures.Select(f => (JsonNode)JsonValue.Create(f)!).ToArray());
+
                     return new ResponseExportBlocks
                     {
-                        Message = $"Export completed: {processedCount} blocks with regex '{regexName}' exported from '{softwarePath}' to '{exportPath}'",
+                        Message = $"Export completed: {processedCount} blocks with regex '{regexName}' exported from '{softwarePath}' to '{exportPath}'"
+                                  + ExportScopeText(softwarePath, softwareUnit)
+                                  + (failures.Count > 0 ? $". {failures.Count} block(s) FAILED: " + string.Join("; ", failures.Take(5)) + (failures.Count > 5 ? " ..." : "") : ""),
                         Items = responseList,
                         Inconsistent = inconsistentInfos,
-                        Meta = new JsonObject
-                        {
-                            ["timestamp"] = DateTime.Now,
-                            ["success"] = true,
-                            ["totalBlocks"] = totalBlocks,
-                            ["exportedBlocks"] = processedCount,
-                            ["inconsistentBlocks"] = inconsistentInfos.Count,
-                            ["duration"] = duration
-                        }
+                        Meta = meta
                     };
                 }
                 else

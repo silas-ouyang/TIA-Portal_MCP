@@ -8,7 +8,7 @@ description: 西门子 TIA Portal V20 的实操约束与坑位清单。涉及 V2
 V20 和 V21 不是"版本号差 1"，是**两套 API 形态**。很多在 V21 上理所当然的做法，在 V20 上直接失败。
 本文件只记 V20 的差异和坑，通用工程规则见 `plc-skill`，MCP 操作规则见 `tia-portal-ops`。
 
-每条规则后面标了来源：`[A]` = tia-portal-mcp v1.4.1 的服务端指令，`[B]` = TIA_MCP_Delivery v2.7.8 的 skill/能力矩阵，`[实测]` = 本机验证。
+每条规则后面标了来源：`[A]` = tia-portal-mcp v1.4.1 的服务端指令，`[B]` = TIA_MCP_Delivery v2.7.11 的 skill/能力矩阵，`[实测]` = 本机验证；如需实时检索西门子官方最新文档/错误码，可直接调用旁挂的 `siemens-docs`（`search_docs` / `read_page`）。
 
 ## 1. 环境与程序集事实（先记住，省很多试错）
 
@@ -210,6 +210,11 @@ END_RUNG wire#w1
 
 主干 RUNG 中间放一个 `wire#名字` 作为节点，支路 RUNG 从 `wire#powerrail` 起、
 用 `END_RUNG wire#名字` 汇合。**不需要手算 UId，也不需要 XML。**
+
+> **两条防崩红线**（网关 D `d_write_block` 已内置静态拦截）：
+> 1. **禁止自反馈并联支路（`start == end` 或未定义 `wire#`）**：如支路从 `wire#w1` 起又汇回 `wire#w1`，TIA 的 `LADSimpleAutoFormatter` 会对空栈 `Pop()` 抛 `InvalidOperationException` 直接让整个博途崩溃。
+> 2. **禁止 `%M0.0` / `%I0.0` 等绝对地址**：SIMATIC SD 导入只接受 PLC 变量表符号（`"启动"`）或局部变量 `#Var`，填绝对地址会导致静默导入 0 个块。
+> 3. **网关 D 现已在 B 上原生支持 `format:'lad-spec'`**：传入结构化 LAD JSON 时，网关会先做静态防崩校验，再自动编译成 `.s7dcl` + `<root />` `.s7res` 并走 `ImportFromDocuments`。
 
 #### 可直接改的最小模板（实测：导入成功 + 编译 0 错）
 
@@ -432,6 +437,23 @@ Contact("步6") · Contact("二号光电") · I_Contact("暂停") · PBox("沿_�
 - 不同 CPU/固件的 HSC 属性名**不得硬编码** `[A]`
 - 若返回 `hsc_properties_reachable=false` 或 `filter_matched_nothing`，说明该参数不在桥接层暴露的属性里（**可达性边界，不是名字映射问题**）——如实告知需在 TIA 里人工组态，不要反复猜 `[A]`
 
+### 5.4 PLC「防护与安全」Openness 属性白名单与不可达边界
+
+Openness 对 CPU「防护与安全」页面仅暴露有限动态属性（不得猜测不存在的用户/证书属性名）：
+
+- **Openness 可读写属性（7 项，以目标 CPU/固件实际枚举存在为准）**：
+  - 访问控制总开关：`PlcAccessControlConfiguration`（`EnabledWithAccessControl` / `Disabled`）
+  - 允许 PUT/GET：`ProtectionEnablePutGetCommunication`（`bool`）
+  - Web 服务器开关：`WebserverActivate`（`bool`）
+  - Syslog 自动接受客户端：`SysLogAutoAcceptClient`（`bool`）
+  - 安全事件汇总间隔 / 高负载汇总 / 汇总单位：`ProtectionIntervalForSummarizeOfSecurityEvents`（`int >= 1`）、`ProtectionSummarizeSecurityEventsOnHighLoad`（`bool`）、`ProtectionUnitForSummarizeOfSecurityEvents`（`int >= 1`）
+- **必须在 TIA 界面人工处理 / 只读的页面（4 项）**：
+  - 保护机密的 PLC 组态数据（密码、下载附加保护）
+  - 访问等级表 / 用户与角色管理 / 匿名访问（Openness 不暴露细粒度用户角色表）
+  - 证书管理器（导入/信任证书无 Openness API，首次转在线弹窗只能人工点「信任」）
+  - 与 TIA Portal 和 HMI 的通信模式（`CommunicationMode` 仅只读，枚举未公开）
+- **硬件下载约束**：修改任何安全属性后必须**编译硬件并执行包含硬件的下载**才在 PLC 生效；纯软件下载不会应用硬件安全配置。
+
 ## 6. 在线与下载
 
 - **`target_interface` 必须分上游**：
@@ -486,6 +508,11 @@ Contact("步6") · Contact("二号光电") · I_Contact("暂停") · PBox("沿_�
 ```
 
 > 若在 `D:\TIA_MCP\benchmarks\` 下验证 V20 黄金块或生成 Route 1 PLCSIM 自驱 Harness，可使用零依赖工具链 `benchmarks/runner/`（`validate-vectors.js` / `offline-eval.js` / `generate-plc-harness.js`，内置 UTF-8 BOM、避让 `"Main"` OB、`VAR_OUTPUT` 禁回读、SE002/AL001/PC008 等 V20 静态反模式检查 `lintSclSource`）。
+>
+> - **`d_diag` 在线与 PLC Web API 扩展**：传 `plc_ip`（仅 S7-1500 / S7-1200 G2 支持，经典 G1 `1214C` 不含 Web API）时，除 `Plc.ReadOperatingMode` 与 `DiagnosticBuffer.Browse` 外，还可传 `read_vars`（`PlcProgram.Read` 按符号直读优化 DB 变量）、`browse_var`（`PlcProgram.Browse`）与 `include_alarms: true`（`Alarms.Browse`）。
+- **人工介入与 `OUTCOME_UNKNOWN` 中断原则**：任意工具返回 `needs_user_action=true` 时（证书信任、机密组态密码、Openness 授权、网卡别名错误、TIA 忙弹窗、`rc=20` 改 IP 等），立即停止自动重试并原样向用户展示 `user_action.steps`，等用户确认后再重试一次；若写操作返回 `outcome_unknown: true, retry_prohibited: true`（超时/通信中断），严禁自动重试，必须先用 `d_status` / `d_tree` / `d_read_block` 核实工程现状。
+- **B `v2.7.11` 能力更新**：已支持 `--read-only` / `TIA_MCP_READ_ONLY=1`、软件单元块/UDT/变量表（`GetPlcTagTables` / `GetPlcTags(softwareUnit)` / `ExportBlocks(softwareUnit)`）、DB 成员递归交叉引用、`GetTypeInfo(includeMembers=true)` 及结构化 `ERROR_CONTEXT` / `meta.failures`。
+> - **Windows Low 完整性级别闪退（`0x80131515` / `0xE0434352`）**：交付目录若被安全软件/下载标记为 `Low Mandatory Level`，.NET 会拒绝加载 Openness DLL。用 `d_doctor` 的 `integrity-level` 项可检出；修复命令：`icacls "<交付包目录>" /grant "$env:USERNAME:(OI)(CI)F" /T /C` 与 `icacls "<交付包目录>" /setintegritylevel "(OI)(CI)Medium" /T /C`。
 
 ## 10. 不要做的事
 
@@ -505,7 +532,7 @@ Contact("步6") · Contact("二号光电") · I_Contact("暂停") · PBox("沿_�
 ## 11. 来源说明
 
 - `[A]` tia-portal-mcp v1.4.1 的 MCP `instructions` 字段（1844 字，随 `initialize` 下发）
-- `[B]` TIA_MCP_Delivery v2.7.8 的 `skill/SKILL.md`（1152 行）与 `docs/tool-capability-matrix.md`
+- `[B]` TIA_MCP_Delivery v2.7.11 的 `skill/SKILL.md` 与 `CHANGELOG.md`
 - `[实测]` 在本机 `D:\TIA_Portal_v20` 上核对目录结构、程序集名与版本号
 
 本文件不覆盖 V21 的差异（V21 请直接看 B 的 SKILL.md），也不替代西门子官方文档。

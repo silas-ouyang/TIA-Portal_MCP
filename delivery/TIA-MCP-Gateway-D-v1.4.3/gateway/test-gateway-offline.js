@@ -118,6 +118,7 @@ function createMockHttpA() {
                 { name: 'get_tia_status', inputSchema: { type: 'object', properties: {} } },
                 { name: 'detect_tia_installations', inputSchema: { type: 'object', properties: {} } },
                 { name: 'connect_tia', inputSchema: { type: 'object', properties: {} } },
+                { name: 'archive_project', inputSchema: { type: 'object', properties: {} } },
               ],
             },
           })
@@ -125,11 +126,13 @@ function createMockHttpA() {
         return;
       }
       res.writeHead(200, { 'Content-Type': 'application/json' });
+      const callName = msg.params && msg.params.name;
+      const callArgs = (msg.params && msg.params.arguments) || {};
       res.end(
         JSON.stringify({
           jsonrpc: '2.0',
           id: msg.id,
-          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] },
+          result: { content: [{ type: 'text', text: JSON.stringify({ ok: true, tool: callName, args: callArgs }) }] },
         })
       );
     });
@@ -174,6 +177,9 @@ const TOOLS = [
   { name: 'ExportAsDocuments', description: 'Export s7dcl', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } },
   { name: 'FindTools', description: 'Find tools in full roster', annotations: { readOnlyHint: true }, inputSchema: { type: 'object', properties: {} } },
   { name: 'CallTool', description: 'Forward tool call', inputSchema: { type: 'object', properties: {} } },
+  { name: 'ImportFromDocuments', description: 'Import s7dcl documents', inputSchema: { type: 'object', properties: {} } },
+  { name: 'CheckDownloadReadiness', description: 'Check download readiness', inputSchema: { type: 'object', properties: {} } },
+  { name: 'DownloadToPlc', description: 'Download to PLC', inputSchema: { type: 'object', properties: {} } },
 ];
 
 process.stdin.setEncoding('utf8');
@@ -186,8 +192,8 @@ process.stdin.on('data', (chunk) => {
     if (!line) continue;
     const msg = JSON.parse(line);
     if (msg.method === 'initialize') {
-      rec({ event: 'initialize' });
-      reply(msg.id, { protocolVersion: '2025-06-18', serverInfo: { name: 'mock-b-offline', version: '2.7.8' }, capabilities: {} });
+      rec({ event: 'initialize', argv: process.argv.slice(2), readOnlyEnv: process.env.TIA_MCP_READ_ONLY || null });
+      reply(msg.id, { protocolVersion: '2025-06-18', serverInfo: { name: 'mock-b-offline', version: '2.7.11' }, capabilities: {} });
     } else if (msg.method === 'tools/list') {
       reply(msg.id, { tools: TOOLS });
     } else if (msg.method === 'tools/call') {
@@ -196,6 +202,9 @@ process.stdin.on('data', (chunk) => {
       const ctl = readCtl();
       rec({ event: 'tool', name, args });
 
+      if (ctl.hangTools && ctl.hangTools[name]) {
+        continue;
+      }
       if (ctl.failTools && ctl.failTools[name]) {
         reply(msg.id, textRes(ctl.failTools[name], true));
         continue;
@@ -293,6 +302,7 @@ function makeGatewayClient(tag, extraEnv) {
   return {
     p,
     stderr,
+    rpc,
     async init() {
       const r = await rpc('initialize', {
         protocolVersion: '2025-06-18',
@@ -348,7 +358,7 @@ function makeGatewayClient(tag, extraEnv) {
       assert.strictEqual(typeof g.fail, 'function');
       assert.strictEqual(typeof g.textOf, 'function');
       assert.strictEqual(typeof g.collectBlockFiles, 'function');
-      assert(Array.isArray(g.TOOLS) && g.TOOLS.length === 15);
+      assert(Array.isArray(g.TOOLS) && g.TOOLS.length === 16 && g.TOOLS.some((t) => t.name === 'd_diag'));
       assert.deepStrictEqual(g.parseLoose('prefix {"ok":true,"n":1} suffix'), { ok: true, n: 1 });
       assert.strictEqual(g.parseLoose('not json'), null);
       assert.strictEqual(g.parseLoose(undefined), null);
@@ -848,6 +858,822 @@ function makeGatewayClient(tag, extraEnv) {
 
       await gw.close();
       return rbJson.blockPath;
+    });
+
+    /* ------------------------------------------------------------ */
+    await runTest('blocks.js content_hash & expected_hash 乐观并发锁校验与 written_hash 回传', async () => {
+      const rt = path.join(workDir, 'blocks-hash');
+      const outbox = path.join(rt, 'outbox');
+      const inbox = path.join(rt, 'inbox');
+      let liveXml = '<Document><!-- v1 --></Document>';
+      const mockB = {
+        name: 'b',
+        ready: true,
+        hasTool: () => true,
+        callTool: async (tool, a) => {
+          if (tool === 'GetBlocksWithHierarchy') {
+            return {
+              content: [
+                {
+                  type: 'text',
+                  text: JSON.stringify({ root: { blocks: [{ name: 'FB_Lock' }], groups: [] } }),
+                },
+              ],
+            };
+          }
+          if (tool === 'ExportBlock') {
+            fs.mkdirSync(a.exportPath, { recursive: true });
+            fs.writeFileSync(path.join(a.exportPath, 'FB_Lock.xml'), '\uFEFF' + liveXml, 'utf8');
+            return { content: [{ type: 'text', text: '{"ok":true}' }] };
+          }
+          if (tool === 'ImportBlock') {
+            liveXml = fs.readFileSync(a.importPath, 'utf8').replace(/^\uFEFF/, '');
+            return { content: [{ type: 'text', text: '{"ok":true}' }] };
+          }
+          return { content: [{ type: 'text', text: '{"ok":true}' }] };
+        },
+      };
+      const bh = createBlockHandlers({
+        getActive: () => 'b',
+        upstreams: new Map([['b', mockB]]),
+        ensureUpstream: async () => mockB,
+        callAnyTool: (u, t, a) => u.callTool(t, a),
+        ensureLockOwnership: () => {},
+        audit: () => {},
+        INBOX_DIR: inbox,
+        OUTBOX_DIR: outbox,
+        RUNTIME_DIR: rt,
+      });
+
+      const rb = await bh.handleReadBlock({ block: 'FB_Lock', format: 'xml' });
+      assert(!rb.isError);
+      const rbJson = parseRes({ result: rb });
+      assert(/^xml:[a-f0-9]{64}$/.test(rbJson.content_hash), `bad content_hash: ${rbJson.content_hash}`);
+
+      // 错误 hash 必须以 state_changed 阻断
+      const staleW = await bh.handleWriteBlock({
+        block: 'FB_Lock',
+        format: 'xml',
+        content: '<Document><!-- v2 --></Document>',
+        expected_hash: 'xml:' + '0'.repeat(64),
+        confirm: true,
+      });
+      assert.strictEqual(staleW.isError, true);
+      const staleJson = parseRes({ result: staleW });
+      assert.strictEqual(staleJson.reason, 'state_changed');
+      assert.strictEqual(staleJson.actual_hash, rbJson.content_hash);
+
+      // absent 对已存在块也应失败
+      const absentW = await bh.handleWriteBlock({
+        block: 'FB_Lock',
+        format: 'xml',
+        content: '<Document><!-- v2 --></Document>',
+        expected_hash: 'absent',
+        confirm: false,
+      });
+      assert.strictEqual(absentW.isError, true);
+      assert.strictEqual(parseRes({ result: absentW }).reason, 'state_changed');
+
+      // 正确 hash 放行并回传新的 written_hash，可用于下一次链式 CAS
+      const okW = await bh.handleWriteBlock({
+        block: 'FB_Lock',
+        format: 'xml',
+        content: '<Document><!-- v2 --></Document>',
+        expected_hash: rbJson.content_hash,
+        confirm: true,
+      });
+      assert(!okW.isError, `expected success, got: ${textOfRes(okW)}`);
+      const okWJson = parseRes({ result: okW });
+      assert.strictEqual(okWJson.executed, true);
+      assert(/^xml:[a-f0-9]{64}$/.test(okWJson.written_hash));
+      assert.notStrictEqual(okWJson.written_hash, rbJson.content_hash);
+
+      // 旧 hash 再写必败，新 written_hash 可继续写 v3
+      const replayOld = await bh.handleWriteBlock({
+        block: 'FB_Lock',
+        format: 'xml',
+        content: '<Document><!-- v3 --></Document>',
+        expected_hash: rbJson.content_hash,
+        confirm: true,
+      });
+      assert.strictEqual(replayOld.isError, true);
+      const okW2 = await bh.handleWriteBlock({
+        block: 'FB_Lock',
+        format: 'xml',
+        content: '<Document><!-- v3 --></Document>',
+        expected_hash: okWJson.written_hash,
+        confirm: true,
+      });
+      assert(!okW2.isError);
+      return okWJson.written_hash;
+    });
+
+    /* ------------------------------------------------------------ */
+    await runTest('diag.js & Gateway RPC: d_diag 在线/PLC Web API/审计日志三合一诊断', async () => {
+      const rt = path.join(workDir, 'diag-rt');
+      fs.mkdirSync(rt, { recursive: true });
+      const logPath = path.join(rt, 'd.log');
+      fs.writeFileSync(
+        logPath,
+        [
+          JSON.stringify({ ts: '2026-01-01T00:00:00Z', event: 'connect', server: 'b', ok: true }),
+          JSON.stringify({ ts: '2026-01-01T00:00:01Z', event: 'write', tool: 'Compile', ok: false, error: 'syntax' }),
+          JSON.stringify({ ts: '2026-01-01T00:00:02Z', event: 'finish', ok: true }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+
+      const rpcCalls = [];
+      const mockRpc = async ({ body, token }) => {
+        rpcCalls.push({ method: body.method, token, params: body.params });
+        if (body.method === 'Api.Login') {
+          return { status: 200, json: { jsonrpc: '2.0', id: body.id, result: { token: 'tok-xyz' } }, text: '' };
+        }
+        if (body.method === 'Plc.ReadOperatingMode') {
+          return { status: 200, json: { jsonrpc: '2.0', id: body.id, result: 'run' }, text: '' };
+        }
+        if (body.method === 'DiagnosticBuffer.Browse') {
+          return {
+            status: 200,
+            json: { jsonrpc: '2.0', id: body.id, result: { entries: [{ short_text: 'CPU RUN' }] } },
+            text: '',
+          };
+        }
+        if (body.method === 'Api.Logout') {
+          return { status: 200, json: { jsonrpc: '2.0', id: body.id, result: true }, text: '' };
+        }
+        return { status: 404, json: null, text: '' };
+      };
+
+      const diagFn = g.createDiagHandler({
+        getActive: () => null,
+        ensureUpstream: async () => null,
+        callAnyTool: async () => null,
+        precheckLock: () => {},
+        readPendingRecovery: () => ({ block: 'FB_Broken', phase: 'compiled' }),
+        LOG_PATH: logPath,
+        audit: () => {},
+        rpcCall: mockRpc,
+      });
+
+      const dRes = await diagFn({
+        mode: 'all',
+        plc_ip: '192.168.0.10',
+        username: 'admin',
+        password: 'secret-value',
+        audit_event: 'write',
+      });
+      assert(!dRes.isError);
+      const dJson = parseRes({ result: dRes });
+      assert.strictEqual(dJson.online.skipped, true);
+      assert.strictEqual(dJson.plcWeb.authenticated, true);
+      assert.strictEqual(dJson.plcWeb.operatingMode, 'run');
+      assert.strictEqual(dJson.plcWeb.diagnosticBuffer.entries[0].short_text, 'CPU RUN');
+      assert.strictEqual(dJson.audit.hasPendingRecovery, true);
+      assert.strictEqual(dJson.audit.entries.length, 1);
+      assert.strictEqual(dJson.audit.recentErrors, 1);
+      // 密码绝不能出现在输出里
+      assert(!JSON.stringify(dJson).includes('secret-value'));
+      assert.deepStrictEqual(
+        rpcCalls.map((c) => c.method),
+        ['Api.Login', 'Plc.ReadOperatingMode', 'DiagnosticBuffer.Browse', 'Api.Logout']
+      );
+
+      // Gateway RPC d_diag 未连接时只查本地审计也能工作
+      const diagCtlPath = path.join(rt, 'mock-ctl.json');
+      fs.writeFileSync(diagCtlPath, JSON.stringify({}), 'utf8');
+      const gw = makeGatewayClient('diag-e2e', { D_RUNTIME_DIR: rt, D_GATEWAY_CONFIG: cfgPath, MOCK_CTL: diagCtlPath });
+      await gw.init();
+      const rpcDiag = await gw.call('d_diag', { mode: 'audit', audit_limit: 2 });
+      assert(!(rpcDiag.result && rpcDiag.result.isError));
+      const rpcDiagJson = parseRes(rpcDiag);
+      assert.strictEqual(rpcDiagJson.audit.totalLines, 3);
+      assert.strictEqual(rpcDiagJson.audit.entries.length, 2);
+      await gw.close();
+      return rpcDiagJson.audit.totalLines;
+    });
+
+    /* ------------------------------------------------------------ */
+    /* 7. 新增能力专项单测（user_actions / lad_builder / connect / diag / gateway） */
+    /* ------------------------------------------------------------ */
+    await runTest('user_actions.js 11 类人工场景匹配、无匹配零污染与 enrichFailureResult', () => {
+      const cases = [
+        ['Changing to online mode failed: The device is not trusted.', 'trust_plc_certificate'],
+        ['Please enter password for confidential PLC configuration data.', 'enter_plc_secret_password'],
+        ['PC interface "WLAN" was not found.', 'select_pc_interface'],
+        ['Target interface "1 X1" not found.', 'select_target_interface'],
+        ['Operation not permitted in online mode.', 'already_online'],
+        ['下载到模块失败，连接到模块超时。', 'check_download_connection'],
+        ['TIA 当前没有打开工程。', 'open_project'],
+        ['Please acknowledge the security dialog for Openness authorization.', 'confirm_openness_authorization'],
+        ['System.Reflection.TargetInvocationException: 发生调用异常', 'tia_busy_retry'],
+        ['System.IO.FileLoadException: HRESULT 0x80131515 (Low Mandatory Level)', 'low_integrity_load_failed'],
+        ['SetAttribute IPAddress failed with rc=20 for IP change', 'ip_immutable_existing_device'],
+      ];
+      for (const [msg, expectedCode] of cases) {
+        const hit = g.explainMessage(msg);
+        assert(hit && hit.code === expectedCode, `expected ${expectedCode} for "${msg}", got ${hit && hit.code}`);
+        assert(Array.isArray(hit.steps) && hit.steps.length >= 2);
+      }
+
+      // 未命中时零污染
+      assert.strictEqual(g.explainMessage('ordinary syntax error on line 3'), null);
+      const plainFail = g.fail('ordinary error');
+      assert.strictEqual(plainFail.isError, true);
+      assert.strictEqual(plainFail.content[0].text, 'ordinary error');
+      const extraFail = g.fail('ordinary error', { finished: false });
+      assert.deepStrictEqual(parseRes({ result: extraFail }), { finished: false });
+
+      // 命中时 fail() 自动附着 user_action
+      const certFail = g.fail('Online failed', { upstream: 'The device is not trusted.' });
+      const certParsed = parseRes({ result: certFail });
+      assert.strictEqual(certParsed.needs_user_action, true);
+      assert.strictEqual(certParsed.user_action.code, 'trust_plc_certificate');
+      assert(typeof certParsed.user_message === 'string' && certParsed.user_message.includes('证书'));
+
+      // enrichFailureResult 对 JSON 与纯文本均生效
+      const jsonEnriched = g.enrichFailureResult(
+        { isError: true, content: [{ type: 'text', text: JSON.stringify({ ok: false, error: 'Not permitted in online mode' }) }] },
+        { textOf: g.textOf, isToolFailure: g.isToolFailure, parseLoose: g.parseLoose }
+      );
+      assert.strictEqual(parseRes({ result: jsonEnriched }).user_action.code, 'already_online');
+
+      const txtEnriched = g.enrichFailureResult(
+        { isError: true, content: [{ type: 'text', text: 'System.Reflection.TargetInvocationException' }] },
+        { textOf: g.textOf, isToolFailure: g.isToolFailure, parseLoose: g.parseLoose }
+      );
+      assert.strictEqual(parseRes({ result: txtEnriched }).user_action.code, 'tia_busy_retry');
+      return `${cases.length} rules verified`;
+    });
+
+    await runTest('lad_builder.js lad-spec 编译、防自反馈/% 地址拦截、.s7dcl 守卫与 B 侧落盘', async () => {
+      const rendered = g.renderLadBlock({
+        name: 'FB_Conveyor_1',
+        kind: 'FB',
+        interface: {
+          input: { Start: 'Bool', Stop: 'Bool', Val: 'Int' },
+          output: { Run: 'Bool', OutVal: 'Int' },
+          static: { Latch: 'Bool', EdgeMem: 'Bool' },
+        },
+        networks: [
+          {
+            rungs: [
+              {
+                steps: [
+                  { contact: '#Start' },
+                  { wire: 'w1' },
+                  { nc_contact: '#Stop' },
+                  { set_coil: '#Latch' },
+                  { coil: '#Run' },
+                ],
+              },
+              {
+                start: 'powerrail',
+                steps: [{ contact: '#Latch' }, { p_box: '#EdgeMem' }],
+                end: 'w1',
+              },
+            ],
+          },
+          {
+            rungs: [
+              {
+                steps: [
+                  { compare: { operator: '>', left: '#Val', right: 'Int#10', data_type: 'Int' } },
+                  { move: { in: '#Val', out: '#OutVal' } },
+                ],
+              },
+            ],
+          },
+        ],
+      });
+      assert.strictEqual(rendered.resContent, '<root />');
+      assert(rendered.s7dcl.includes('FUNCTION_BLOCK "FB_Conveyor_1"'));
+      assert(rendered.s7dcl.includes('{ S7_Language := "LAD" }'));
+      assert(rendered.s7dcl.includes('S_Coil( #Latch )'));
+      assert(rendered.s7dcl.includes('PBox( #EdgeMem )'));
+      assert(rendered.s7dcl.includes('END_RUNG wire#w1'));
+      assert.strictEqual(g.validateS7dclSource(rendered.s7dcl).ok, true);
+
+      // 拦截自反馈支路与 % 绝对地址
+      assert.throws(
+        () =>
+          g.renderLadBlock({
+            name: 'FB_Loop',
+            kind: 'FB',
+            networks: [{ rungs: [{ steps: [{ wire: 'w1' }, { coil: '#Q' }] }, { start: 'w1', end: 'w1', steps: [{ contact: '#I' }] }] }],
+          }),
+        /自反馈/
+      );
+      assert.throws(
+        () =>
+          g.renderLadBlock({
+            name: 'FC_Abs',
+            kind: 'FC',
+            networks: [{ rungs: [{ steps: [{ contact: '%M0.0' }, { coil: '"Out"' }] }] }],
+          }),
+        /绝对地址/
+      );
+      assert.throws(() => g.renderLadBlock({ name: 'FC_Bad', kind: 'FC', interface: { static: { S: 'Bool' } }, networks: [{ rungs: [{ steps: [{ contact: '#A' }] }] }] }), /static/);
+      assert.throws(() => g.renderLadBlock({ name: 'OB_Bad', kind: 'OB', interface: { output: { O: 'Bool' } }, networks: [{ rungs: [{ steps: [{ contact: '#A' }] }] }] }), /OB/);
+
+      // validateS7dclSource 四类规则 + 注释不误报 + 极简无 NETWORK 桩放行
+      assert.strictEqual(g.validateS7dclSource('FUNCTION_BLOCK "FB_Stub"\nBEGIN\nEND_FUNCTION_BLOCK').ok, true);
+      assert.strictEqual(
+        g.validateS7dclSource(
+          '{ S7_Optimized := "TRUE"; }\nFUNCTION "FC_Cmt" : Void\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#powerrail\n// %M0.0 in comment\nContact("Start")\nCoil("Run")\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION\n'
+        ).ok,
+        true
+      );
+      assert.strictEqual(
+        g.validateS7dclSource('{ S7_NetworkTitle := "中文标题" }\nNETWORK\nRUNG wire#powerrail\nContact("A")\nEND_RUNG\nEND_NETWORK').ok,
+        false
+      );
+      assert.strictEqual(
+        g.validateS7dclSource('FUNCTION "FC_NoLang" : Void\nNETWORK\nRUNG wire#powerrail\nContact("A")\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION').ok,
+        false
+      );
+      assert.strictEqual(
+        g.validateS7dclSource('FUNCTION "FC_Loop" : Void\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#w1\nContact("A")\nEND_RUNG wire#w1\nEND_NETWORK\nEND_FUNCTION').ok,
+        false
+      );
+      assert.strictEqual(
+        g.validateS7dclSource('FUNCTION "FC_Abs" : Void\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#powerrail\nContact("%M0.0")\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION').ok,
+        false
+      );
+
+      // B 侧 d_write_block(format='lad-spec') 干跑与实写
+      const rt = path.join(workDir, 'blocks-lad-spec');
+      const called = [];
+      const mockB = {
+        name: 'b',
+        ready: true,
+        hasTool: () => true,
+        callTool: async (t, a) => {
+          called.push({ t, a });
+          return { content: [{ type: 'text', text: '{"ok":true}' }] };
+        },
+      };
+      const bh = createBlockHandlers({
+        getActive: () => 'b',
+        upstreams: new Map([['b', mockB]]),
+        ensureUpstream: async () => mockB,
+        callAnyTool: (u, t, a) => u.callTool(t, a),
+        ensureLockOwnership: () => {},
+        audit: () => {},
+        INBOX_DIR: path.join(rt, 'inbox'),
+        OUTBOX_DIR: path.join(rt, 'outbox'),
+        RUNTIME_DIR: rt,
+      });
+      const specStr = JSON.stringify({
+        kind: 'FC',
+        networks: [{ rungs: [{ steps: [{ contact: '"启动"' }, { coil: '"运行"' }] }] }],
+      });
+      const dryRes = parseRes(await bh.handleWriteBlock({ block: 'FC_Start', format: 'lad-spec', content: specStr }));
+      assert.strictEqual(dryRes.plan[0].tool, 'ImportFromDocuments');
+      assert(dryRes.prepared && dryRes.prepared.bom === true && dryRes.resFile && dryRes.resFile.bom === true);
+      assert.strictEqual(fs.readFileSync(dryRes.resFile.path, 'utf8').replace(/^\uFEFF/, ''), '<root />');
+      assert.strictEqual(called.length, 0);
+
+      const execRes = parseRes(await bh.handleWriteBlock({ block: 'FC_Start', format: 'lad-spec', content: specStr, confirm: true }));
+      assert.strictEqual(execRes.executed, true);
+      assert.strictEqual(called[0].t, 'ImportFromDocuments');
+      return 'lad_builder & B lad-spec ok';
+    });
+
+    await runTest('connect.js TargetInvocationException 重试/不误回退 & checkIntegrityAndAssemblies 检出 Low/缺 DLL', async () => {
+      const rt = path.join(workDir, 'connect-retry');
+      const lm = createLockManager({ runtimeDir: rt });
+      let bTries = 0;
+      let aCalls = 0;
+      const fakeA = {
+        name: 'a',
+        url: 'http://127.0.0.1:8000/mcp',
+        cfg: { kind: 'http', url: 'http://127.0.0.1:8000/mcp', spawn: { command: NODE } },
+        ready: true,
+        isManagedRunning: () => false,
+        stop: () => {},
+        callTool: async () => {
+          aCalls++;
+          return { content: [{ type: 'text', text: '{"ok":true}' }] };
+        },
+      };
+      const fakeB = {
+        name: 'b',
+        cfg: { kind: 'stdio', byVersion: { '20': { command: NODE } } },
+        ready: true,
+        isManagedRunning: () => true,
+        stop: () => {},
+        resolveLaunchFor: () => ({ command: NODE }),
+        callTool: async (tool) => {
+          if (tool === 'Connect') {
+            bTries++;
+            if (bTries <= 2) throw new Error('System.Reflection.TargetInvocationException: TIA busy');
+            return { content: [{ type: 'text', text: '{"ok":true}' }] };
+          }
+          if (tool === 'GetProject') return { content: [{ type: 'text', text: '{"items":[{"name":"P1"}]}' }] };
+          return { content: [{ type: 'text', text: '{"ok":true}' }] };
+        },
+      };
+      const upMap = new Map([
+        ['a', fakeA],
+        ['b', fakeB],
+      ]);
+      const ch = createConnectHandlers({
+        upstreams: upMap,
+        ensureUpstream: async (n) => upMap.get(n),
+        setActive: async (n) => ({ up: upMap.get(n), notes: [] }),
+        deactivate: async () => null,
+        clearActive: () => {},
+        readLock: lm.readLock,
+        lockIsStale: lm.lockIsStale,
+        precheckLock: lm.precheckLock,
+        releaseLock: lm.releaseLock,
+        connectRetryAttempts: 3,
+        connectRetryDelayMs: 10,
+        probeLocalTia: async () => ({
+          ok: true,
+          installed: [{ major: 20, version: 'V20', publicApi: [] }],
+          installedMajors: [20],
+          excludedEntries: [],
+          portals: [],
+          opennessGroup: { ok: true, detail: 'ok' },
+          bVariants: { '20': { path: NODE, exists: true } },
+        }),
+      });
+
+      // 1) 前两次 TargetInvocationException，第三次成功
+      const okConn = parseRes(await ch.handleConnect({ version: '20' }));
+      assert.strictEqual(okConn.routedTo, 'b');
+      assert.strictEqual(bTries, 3);
+      assert.strictEqual(okConn.result.connectAttempts, 3);
+
+      // 2) 连续 3 次 TargetInvocationException：不误回退 A，且返回 tia_busy_retry 指引
+      bTries = 0;
+      fakeB.callTool = async (tool) => {
+        if (tool === 'Connect') {
+          bTries++;
+          throw new Error('System.Reflection.TargetInvocationException: dialog open');
+        }
+        return { content: [{ type: 'text', text: '{}' }] };
+      };
+      const busyConn = await ch.handleConnect({ version: '20' });
+      assert.strictEqual(busyConn.isError, true);
+      const busyJson = parseRes({ result: busyConn });
+      assert.strictEqual(bTries, 3);
+      assert.strictEqual(aCalls, 0, 'TargetInvocationException must not fallback to A');
+      assert.strictEqual(busyJson.needs_user_action, true);
+      assert.strictEqual(busyJson.user_action.code, 'tia_busy_retry');
+      assert(busyJson.error.includes('10–30 秒'));
+
+      // 3) checkIntegrityAndAssemblies 检出 Low Mandatory Level 与缺失 Openness DLL
+      const secLow = await g.checkIntegrityAndAssemblies(
+        upMap,
+        { installed: [{ major: 20, version: 'V20', path: 'C:\\TIA\\Portal V20' }] },
+        {
+          platform: 'win32',
+          _existsSync: (p) => p === NODE,
+          _runCmd: async () => ({ ok: true, stdout: 'Mandatory Label\\Low Mandatory Level', stderr: '' }),
+        }
+      );
+      assert.strictEqual(secLow.integrityCheck.ok, false);
+      assert.strictEqual(secLow.assembliesCheck.ok, false);
+      assert(secLow.fixes.some((f) => f.includes('/setintegritylevel "(OI)(CI)Medium"')));
+      return 'retry=3, no-fallback, low-integrity & dll checks ok';
+    });
+
+    await runTest('diag.js readAuditTail 汇总 usageSummary + gateway.js buildTools/d_download密码/archive去后缀', async () => {
+      const rt = path.join(workDir, 'diag-usage');
+      fs.mkdirSync(rt, { recursive: true });
+      const logPath = path.join(rt, 'd.log');
+      const todayIso = new Date().toISOString().slice(0, 10);
+      fs.writeFileSync(
+        logPath,
+        [
+          JSON.stringify({ ts: `${todayIso}T01:00:00Z`, event: 'call', tool: 'Compile', ok: true }),
+          JSON.stringify({ ts: `${todayIso}T01:05:00Z`, event: 'call', tool: 'Compile', ok: false, error: 'err' }),
+          JSON.stringify({ ts: '2026-01-01T00:00:00Z', event: 'connect', ok: true }),
+        ].join('\n') + '\n',
+        'utf8'
+      );
+      const tail = g.readAuditTail(logPath, { limit: 10 });
+      assert.strictEqual(tail.usageSummary.todayCount, 2);
+      assert.strictEqual(tail.usageSummary.totalCount, 3);
+      assert.strictEqual(tail.usageSummary.errorCount, 1);
+      assert.strictEqual(tail.usageSummary.byTool.Compile.count, 2);
+      assert.strictEqual(tail.usageSummary.byTool.Compile.errors, 1);
+
+      const prefTools = g.buildTools({ preferences: { preferredLanguage: 'LAD', preferredBlock: 'FB_FC' } });
+      assert.strictEqual(prefTools.length, 16);
+      assert(prefTools.find((t) => t.name === 'd_write_block').description.includes('【配置偏好】'));
+      assert(prefTools.find((t) => t.name === 'd_connect').description.includes('默认语言=LAD'));
+
+      // Gateway RPC: d_download 透传 password 且审计日志无明文密码 + d_call a.archive_project 剥离 .zap20
+      const rpcRt = path.join(workDir, 'gw-extra-rpc');
+      const bLog = path.join(workDir, 'gw-extra-b.jsonl');
+      const gw = makeGatewayClient('extra-rpc', { D_RUNTIME_DIR: rpcRt, D_GATEWAY_CONFIG: cfgPath, MOCK_LOG: bLog });
+      await gw.init();
+      await gw.call('d_connect', { version: '20' });
+      const dlRes = await gw.call('d_download', {
+        pc_interface_name: 'PLCSIM',
+        target_interface: '192.168.0.1',
+        password: 'SuperSecretPwd!1',
+        confirm: true,
+      });
+      assert(!(dlRes.result && dlRes.result.isError));
+      const bCalls = fs
+        .readFileSync(bLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      const dlCall = bCalls.find((e) => e.name === 'DownloadToPlc');
+      assert(dlCall && dlCall.args.password === 'SuperSecretPwd!1');
+      const auditText = fs.existsSync(path.join(rpcRt, 'd.log')) ? fs.readFileSync(path.join(rpcRt, 'd.log'), 'utf8') : '';
+      assert(!auditText.includes('SuperSecretPwd!1'), 'd.log must never store plaintext password');
+
+      const archRes = await gw.call('d_call', { server: 'a', tool: 'archive_project', arguments: { archive_name: 'line1.zap20' } });
+      assert(!(archRes.result && archRes.result.isError));
+      const archBody = parseRes(archRes);
+      assert.strictEqual(archBody.args.archive_name, 'line1');
+      await gw.close();
+      return 'usageSummary + prefTools + password + zap-strip ok';
+    });
+
+    await runTest('safety.js 单元测试: 只读分级/绑定预设/OUTCOME_UNKNOWN/危险路径/落盘校验', () => {
+      assert.strictEqual(g.isReadOnlyMode({}, {}, ['node', 'gateway.js', '--read-only']), true);
+      assert.strictEqual(g.isReadOnlyMode({}, { D_READ_ONLY: '1' }, []), true);
+      assert.strictEqual(g.isReadOnlyMode({ readOnly: true }, {}, []), true);
+      assert.strictEqual(g.isReadOnlyMode({}, {}, []), false);
+
+      // 只读与变更工具边界
+      assert.strictEqual(g.isMutatingUpstreamTool('GetOnlineState'), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('CheckDownloadReadiness'), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('DescribeBlockLogic'), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('ExportBlock'), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('FindTools'), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('Doctor', { fix: false }), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('Doctor', {}), true);
+      assert.strictEqual(g.isMutatingUpstreamTool('DeletePlcBlock', { dryRun: true }), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('DeletePlcBlock', { dryRun: false }), true);
+      assert.strictEqual(g.isMutatingUpstreamTool('SaveProject'), true);
+      assert.strictEqual(g.isMutatingUpstreamTool('DownloadToPlc'), true);
+      assert.strictEqual(g.isMutatingUpstreamTool('CallTool', { name: 'SaveProject', argumentsJson: '{}' }), true);
+      assert.strictEqual(g.isMutatingUpstreamTool('CallTool', { name: 'GetProjectTree', argumentsJson: '{}' }), false);
+      assert.strictEqual(g.isMutatingUpstreamTool('UnknownCustomTool'), true);
+
+      // 绑定预设注入与冲突拦截
+      const presets = g.normalizePresets({ presets: { project_file_path: 'D:\\Proj\\A.ap20', plc: 'PLC_1' } });
+      const okPreset = g.applyBindingPresets('d_connect', { version: '20' }, presets);
+      assert.strictEqual(okPreset.ok, true);
+      assert.strictEqual(okPreset.args.project_file_path, 'D:\\Proj\\A.ap20');
+      assert.strictEqual(okPreset.args.plc_name, 'PLC_1');
+      const badPreset = g.applyBindingPresets('d_connect', { project_file_path: 'D:\\Other\\B.ap20' }, presets);
+      assert.strictEqual(badPreset.ok, false);
+      assert.strictEqual(badPreset.preset_violation, true);
+
+      // OUTCOME_UNKNOWN
+      assert.strictEqual(g.isOutcomeUnknownError(new Error('b.SaveProject 超时 500ms')), true);
+      assert.strictEqual(g.isOutcomeUnknownError('write EPIPE'), true);
+      assert.strictEqual(g.isOutcomeUnknownError('Compile failed on syntax error'), false);
+
+      // 危险导出路径校验
+      for (const badP of ['C:\\', 'C:\\Windows\\System32\\out', 'C:\\Program Files\\TIA', 'D:\\TIA_Portal_v20\\Portal V20\\out', 'C:\\Temp\\..\\Windows\\x']) {
+        const res = g.validateSafeOutputPath(badP, { platform: 'win32' });
+        assert.strictEqual(res.ok, false, `must reject unsafe path: ${badP}`);
+        assert.strictEqual(res.unsafe_path, true);
+      }
+      assert.strictEqual(g.validateSafeOutputPath('D:\\TIA_MCP\\outbox\\blk', { platform: 'win32' }).ok, true);
+
+      // 落盘校验：空文件 & 残缺 XML 拦截；有效 XML & YAML/空占位 .s7res 放行
+      const verDir = path.join(workDir, 'verify-files');
+      fs.mkdirSync(verDir, { recursive: true });
+      const bigXml = path.join(verDir, 'FB_Big.xml');
+      fs.writeFileSync(bigXml, '\uFEFF<Document><SW.Blocks.FB>' + 'x'.repeat(120) + '</SW.Blocks.FB></Document>', 'utf8');
+      assert.strictEqual(g.verifyExportedFiles([{ name: 'FB_Empty.xml', path: '', bytes: 0, content: '' }]).diskVerified, false);
+      assert.strictEqual(g.verifyExportedFiles([{ name: 'FB_Bad.xml', path: '', bytes: 12, content: '<Document><Broken' }]).diskVerified, false);
+      assert.strictEqual(
+        g.verifyExportedFiles([
+          { name: 'FB_Lad.s7dcl', path: '', bytes: 30, content: 'FUNCTION_BLOCK "FB_Lad"\nEND_FUNCTION_BLOCK' },
+          { name: 'FB_Lad.s7res', path: '', bytes: 42, content: 'MultiLingualTexts:\n  - id: MLC_1\n    en-US: Title\n' },
+          { name: 'FB_EmptyRes.s7res', path: '', bytes: 8, content: '<root />' },
+          { name: 'FB_Big.xml', path: bigXml, bytes: 160, chars: 160, omitted: true, content: null },
+        ]).diskVerified,
+        true
+      );
+      return 'safety module verified';
+    });
+
+    await runTest('collectBlockFiles 超限整项省略(content=null) + computeFilesHash 返回 null + d_read_block 损坏XML拒收', async () => {
+      const ovDir = path.join(workDir, 'oversize-dir');
+      fs.mkdirSync(ovDir, { recursive: true });
+      fs.writeFileSync(path.join(ovDir, 'FB_Huge.xml'), '<Document><Body>' + 'A'.repeat(200) + '</Body></Document>', 'utf8');
+      const files = g.collectBlockFiles(ovDir, { maxItemChars: 80 });
+      assert.strictEqual(files.length, 1);
+      assert.strictEqual(files[0].omitted, true);
+      assert.strictEqual(files[0].content, null);
+      assert(files[0].chars > 200);
+      assert.strictEqual(g.computeFilesHash(files, 'xml'), null);
+
+      // d_read_block 碰到上游写出损坏 XML 时应报错拒收
+      const { createBlockHandlers } = require('./lib/blocks');
+      const bh = createBlockHandlers({
+        getActive: () => 'b',
+        upstreams: new Map([['b', { name: 'b', ready: true, hasTool: () => true }]]),
+        ensureUpstream: async () => ({
+          name: 'b',
+          ready: true,
+          hasTool: () => true,
+          callTool: async (tool, a) => {
+            if (tool === 'GetBlocksWithHierarchy') return g.ok({ root: { blocks: [{ name: 'FB_BadXml' }], groups: [] } });
+            if (tool === 'ExportBlock') {
+              fs.mkdirSync(a.exportPath, { recursive: true });
+              fs.writeFileSync(path.join(a.exportPath, 'FB_BadXml.xml'), '<Document>TRUNCATED', 'utf8');
+              return g.ok({ ok: true });
+            }
+            return g.ok({});
+          },
+        }),
+        callAnyTool: async (up, t, a) => up.callTool(t, a),
+        ensureLockOwnership: () => {},
+        audit: () => {},
+        INBOX_DIR: path.join(workDir, 'badxml-in'),
+        OUTBOX_DIR: path.join(workDir, 'badxml-out'),
+        RUNTIME_DIR: path.join(workDir, 'badxml-rt'),
+      });
+      const badRead = await bh.handleReadBlock({ block: 'FB_BadXml', format: 'xml' });
+      assert.strictEqual(badRead.isError, true);
+      const badJson = parseRes({ result: badRead });
+      assert.strictEqual(badJson.diskVerification.diskVerified, false);
+      assert(badJson.diskVerification.unparsableFiles.includes('FB_BadXml.xml'));
+      return 'oversize omit & corrupt xml gate ok';
+    });
+
+    await runTest('diag.js queryPlcWebDiagnostics 支持 PlcProgram.Browse/Read 与 Alarms.Browse + Api.Logout', async () => {
+      const rpcSeq = [];
+      const webRes = await g.queryPlcWebDiagnostics({
+        plcIp: '192.168.250.10',
+        username: 'admin',
+        password: 'pwd',
+        browseVar: 'DB_Data',
+        readVars: ['"DB_Data".Speed', '"DB_Data".Run'],
+        includeAlarms: true,
+        rpcCall: async ({ body }) => {
+          rpcSeq.push(body.method);
+          if (body.method === 'Api.Login') return { status: 200, json: { result: { token: 'tok-9' } } };
+          if (body.method === 'Plc.ReadOperatingMode') return { status: 200, json: { result: 'run' } };
+          if (body.method === 'DiagnosticBuffer.Browse') return { status: 200, json: { result: { entries: [] } } };
+          if (body.method === 'PlcProgram.Browse') return { status: 200, json: { result: [{ name: 'Speed' }, { name: 'Run' }] } };
+          if (body.method === 'PlcProgram.Read') return { status: 200, json: { result: body.params.var.includes('Speed') ? 1500 : true } };
+          if (body.method === 'Alarms.Browse') return { status: 200, json: { result: { alarms: [{ id: 1 }] } } };
+          if (body.method === 'Api.Logout') return { status: 200, json: { result: true } };
+          throw new Error(`unexpected ${body.method}`);
+        },
+      });
+      assert.strictEqual(webRes.authenticated, true);
+      assert.strictEqual(webRes.programBrowse.length, 2);
+      assert.deepStrictEqual(webRes.programValues, [
+        { var: '"DB_Data".Speed', ok: true, value: 1500 },
+        { var: '"DB_Data".Run', ok: true, value: true },
+      ]);
+      assert.strictEqual(webRes.alarms.alarms.length, 1);
+      assert.deepStrictEqual(rpcSeq, [
+        'Api.Login',
+        'Plc.ReadOperatingMode',
+        'DiagnosticBuffer.Browse',
+        'PlcProgram.Browse',
+        'PlcProgram.Read',
+        'PlcProgram.Read',
+        'Alarms.Browse',
+        'Api.Logout',
+      ]);
+      return 'web api browse/read/alarms ok';
+    });
+
+    await runTest('Gateway RPC: D_READ_ONLY=1 隐藏写工具/拦截写调用与写透传/传播 --read-only 给 B', async () => {
+      const roRt = path.join(workDir, 'gw-ro-rt');
+      const roLog = path.join(workDir, 'gw-ro-b.jsonl');
+      const roGw = makeGatewayClient('ro-e2e', {
+        D_RUNTIME_DIR: roRt,
+        D_GATEWAY_CONFIG: cfgPath,
+        D_READ_ONLY: '1',
+        MOCK_LOG: roLog,
+      });
+      const initMsg = await roGw.init();
+      assert(initMsg.result.capabilities && initMsg.result.capabilities.prompts);
+      assert(initMsg.result.instructions.includes('只读模式已激活'));
+
+      const listed = await roGw.rpc('tools/list', {});
+      const toolNames = (listed.result.tools || []).map((t) => t.name);
+      assert.strictEqual(toolNames.length, 10);
+      assert(!toolNames.includes('d_write_block') && !toolNames.includes('d_save') && !toolNames.includes('d_download'));
+
+      const wrBlk = await roGw.call('d_write_block', { block: 'FC_1', format: 'scl', content: 'FUNCTION "FC_1" : Void' });
+      assert.strictEqual(wrBlk.result.isError, true);
+      assert.strictEqual(parseRes(wrBlk).read_only_blocked, true);
+
+      const svBlk = await roGw.call('d_save', {});
+      assert.strictEqual(svBlk.result.isError, true);
+      assert.strictEqual(parseRes(svBlk).read_only_blocked, true);
+
+      const docClrBlk = await roGw.call('d_doctor', { clear_pending_recovery: true });
+      assert.strictEqual(docClrBlk.result.isError, true);
+      assert.strictEqual(parseRes(docClrBlk).read_only_blocked, true);
+
+      const callSaveBlk = await roGw.call('d_call', { server: 'b', tool: 'SaveProject', arguments: {} });
+      assert.strictEqual(callSaveBlk.result.isError, true);
+      assert.strictEqual(parseRes(callSaveBlk).read_only_blocked, true);
+
+      const callReadOk = await roGw.call('d_call', { server: 'b', tool: 'GetProjectTree', arguments: {} });
+      assert(!(callReadOk.result && callReadOk.result.isError));
+
+      const bEvents = fs
+        .readFileSync(roLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      const bInit = bEvents.find((e) => e.event === 'initialize');
+      assert(bInit && Array.isArray(bInit.argv) && bInit.argv.includes('--read-only'));
+      assert.strictEqual(bInit.readOnlyEnv, '1');
+      assert(!bEvents.some((e) => e.name === 'SaveProject'));
+      await roGw.close();
+      return 'read-only rpc & B propagation ok';
+    });
+
+    await runTest('Gateway RPC: presets 硬绑定 + prompts/list&get + unsafe_path + OUTCOME_UNKNOWN 禁重试', async () => {
+      const pRt = path.join(workDir, 'gw-preset-rt');
+      const pCtl = path.join(workDir, 'gw-preset-ctl.json');
+      const pLog = path.join(workDir, 'gw-preset-b.jsonl');
+      fs.writeFileSync(pCtl, JSON.stringify({}), 'utf8');
+      const presetCfgPath = path.join(workDir, 'mock-d-presets.config.json');
+      const baseCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      baseCfg.presets = {
+        project_file_path: 'D:\\TIA_Projects\\Demo.ap20',
+        plc: 'PLC_Line1',
+        export_dir: path.join(workDir, 'preset-outbox'),
+      };
+      fs.writeFileSync(presetCfgPath, JSON.stringify(baseCfg), 'utf8');
+
+      const pGw = makeGatewayClient('preset-e2e', {
+        D_RUNTIME_DIR: pRt,
+        D_GATEWAY_CONFIG: presetCfgPath,
+        MOCK_CTL: pCtl,
+        MOCK_LOG: pLog,
+      });
+      await pGw.init();
+
+      // 1) presets 从 schema 移除锁定字段，自动注入并在冲突时拦截
+      const tl = await pGw.rpc('tools/list', {});
+      const connTool = tl.result.tools.find((t) => t.name === 'd_connect');
+      assert(!connTool.inputSchema.properties.project_file_path);
+      assert(!connTool.inputSchema.properties.plc_name);
+
+      const badConn = await pGw.call('d_connect', { version: '20', project_file_path: 'D:\\Other\\Evil.ap20' });
+      assert.strictEqual(badConn.result.isError, true);
+      assert.strictEqual(parseRes(badConn).preset_violation, true);
+
+      const okUse = await pGw.call('d_use', { server: 'b' });
+      assert(!(okUse.result && okUse.result.isError));
+      const cmpOk = await pGw.call('d_compile', {});
+      assert(!(cmpOk.result && cmpOk.result.isError));
+
+      // 2) MCP prompts/list & prompts/get
+      const pl = await pGw.rpc('prompts/list', {});
+      const pNames = (pl.result.prompts || []).map((p) => p.name);
+      assert.deepStrictEqual(pNames, ['tia_audit_project', 'tia_safe_edit_block', 'tia_block_impact', 'tia_diagnose_plc']);
+      const pgOk = await pGw.rpc('prompts/get', { name: 'tia_safe_edit_block', arguments: { block: 'FB_Valve', format: 'scl' } });
+      assert(pgOk.result && pgOk.result.messages[0].content.text.includes('FB_Valve'));
+      const pgMissing = await pGw.rpc('prompts/get', { name: 'tia_safe_edit_block', arguments: {} });
+      assert(pgMissing.error && pgMissing.error.code === -32602);
+
+      // 3) 危险导出路径前哨拦截
+      const unsafeExp = await pGw.call('d_call', {
+        server: 'b',
+        tool: 'ExportBlock',
+        arguments: { softwarePath: 'PLC_Line1', blockPath: 'FB_1', exportPath: 'C:\\Windows\\System32\\out' },
+      });
+      assert.strictEqual(unsafeExp.result.isError, true);
+      assert.strictEqual(parseRes(unsafeExp).unsafe_path, true);
+
+      // 4) OUTCOME_UNKNOWN: SaveProject 超时且传 retries=2 时只执行 1 次，绝不重放
+      fs.writeFileSync(pCtl, JSON.stringify({ hangTools: { SaveProject: true } }), 'utf8');
+      const hangRes = await pGw.call('d_call', { server: 'b', tool: 'SaveProject', timeoutMs: 300, retries: 2 });
+      assert.strictEqual(hangRes.result.isError, true);
+      const hangJson = parseRes(hangRes);
+      assert.strictEqual(hangJson.outcome_unknown, true);
+      assert.strictEqual(hangJson.retry_prohibited, true);
+
+      const bEvents = fs
+        .readFileSync(pLog, 'utf8')
+        .trim()
+        .split('\n')
+        .map((l) => JSON.parse(l));
+      const cmpCall = bEvents.find((e) => e.name === 'CompileAndDiagnosePlc');
+      assert(cmpCall && cmpCall.args.softwarePath === 'PLC_Line1');
+      assert(!bEvents.some((e) => e.name === 'ExportBlock'));
+      const saveAttempts = bEvents.filter((e) => e.name === 'SaveProject').length;
+      assert.strictEqual(saveAttempts, 1, `expected 1 attempt on OUTCOME_UNKNOWN, got ${saveAttempts}`);
+
+      await pGw.close();
+      return 'presets + prompts + unsafe_path + outcome_unknown ok';
     });
   } finally {
     for (const fn of cleanupHooks) {

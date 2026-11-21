@@ -775,7 +775,11 @@ namespace TiaMcpServer.Siemens
 
                     try
                     {
-                        _project = _portal?.Projects.OpenWithUpgrade(fi);
+                        // Read-only mode (#67): upgrading an older project writes an upgraded copy, so open as-is;
+                        // TIA then refuses an older-version project instead of converting it.
+                        _project = TiaMcpServer.ModelContextProtocol.ReadOnlyPolicy.Enabled
+                            ? _portal?.Projects.Open(fi)
+                            : _portal?.Projects.OpenWithUpgrade(fi);
                         _projectOpenedByUs = true;
                     }
                     catch (Exception ex)
@@ -833,7 +837,7 @@ namespace TiaMcpServer.Siemens
             }
         }
 
-        public bool CreateProject(string directoryPath, string projectName, bool closeForeignProject = false, bool supportSimulation = false)
+        public bool CreateProject(string directoryPath, string projectName, bool closeForeignProject = false)
         {
             var foreign = ForeignOpenProjectName();
             if (foreign != null && !closeForeignProject)
@@ -869,10 +873,6 @@ namespace TiaMcpServer.Siemens
                 var created = _portal!.Projects.Create(di, projectName);
                 _project = created;
                 _projectOpenedByUs = true;
-                if (supportSimulation && _project != null)
-                {
-                    _project.IsSimulationDuringBlockCompilationEnabled = true;
-                }
                 return _project != null;
             }
             catch (Exception ex)
@@ -880,26 +880,6 @@ namespace TiaMcpServer.Siemens
                 _logger?.LogError(ex, "CreateProject failed: dir={Dir}, name={Name}", directoryPath, projectName);
                 return false;
             }
-        }
-
-        public JsonObject SetProjectSimulationSupport(bool enabled = true, bool? supportVirtualPlc = null)
-        {
-            if (IsProjectNull())
-                throw new PortalException(PortalErrorCode.InvalidState, "No project open.");
-
-            _project!.IsSimulationDuringBlockCompilationEnabled = enabled;
-            if (supportVirtualPlc.HasValue)
-            {
-                _project.IsVirtualPlcDuringBlockCompilationEnabled = supportVirtualPlc.Value;
-            }
-
-            return new JsonObject
-            {
-                ["ok"] = true,
-                ["projectName"] = _project.Name ?? "",
-                ["isSimulationDuringBlockCompilationEnabled"] = _project.IsSimulationDuringBlockCompilationEnabled,
-                ["isVirtualPlcDuringBlockCompilationEnabled"] = _project.IsVirtualPlcDuringBlockCompilationEnabled
-            };
         }
 
         public object? GetProjectInfo()

@@ -11,8 +11,10 @@
  *  - 版本探测与路由映射（versionFromPath / normalizeVersion / pickServerForVersion / resolveConnectVersion）
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
+const { attachUserAction } = require('./user_actions');
 
 const PROTOCOL = '2025-06-18';
 const VERSION = '1.4.3';
@@ -118,7 +120,8 @@ function ok(payload) {
 }
 
 function fail(message, extra) {
-  const body = extra ? `${message}\n\n${JSON.stringify(extra, null, 1)}` : message;
+  const enriched = attachUserAction(extra, message, extra);
+  const body = enriched ? `${message}\n\n${JSON.stringify(enriched, null, 1)}` : message;
   return { content: [{ type: 'text', text: body }], isError: true };
 }
 
@@ -230,7 +233,20 @@ function compileHasErrors(text) {
 /* 块文件收集 / 目标规范化 / 计划容错                                  */
 /* ------------------------------------------------------------------ */
 
-function collectBlockFiles(dir) {
+function resolveMaxItemChars(cfg = config, env = process.env) {
+  const fromEnv = env && env.D_MAX_ITEM_CHARS !== undefined ? Number(env.D_MAX_ITEM_CHARS) : NaN;
+  if (Number.isInteger(fromEnv) && fromEnv > 0) return fromEnv;
+  const fromCfg =
+    cfg && cfg.limits && typeof cfg.limits === 'object' && cfg.limits.maxItemChars !== undefined
+      ? Number(cfg.limits.maxItemChars)
+      : NaN;
+  if (Number.isInteger(fromCfg) && fromCfg > 0) return fromCfg;
+  return 120000;
+}
+
+function collectBlockFiles(dir, opts = {}) {
+  const maxItemChars =
+    Number.isInteger(opts.maxItemChars) && opts.maxItemChars > 0 ? opts.maxItemChars : resolveMaxItemChars();
   const files = [];
   try {
     for (const ent of fs.readdirSync(dir, { recursive: true, withFileTypes: true })) {
@@ -239,12 +255,46 @@ function collectBlockFiles(dir) {
       if (!/\.(xml|scl|s7dcl|s7res)$/i.test(ent.name)) continue;
       const full = path.join(ent.parentPath ?? ent.path ?? dir, ent.name);
       const txt = fs.readFileSync(full, 'utf8');
-      files.push({ name: ent.name, path: full, bytes: Buffer.byteLength(txt, 'utf8'), content: txt.slice(0, 120000) });
+      const bytes = Buffer.byteLength(txt, 'utf8');
+      if (txt.length > maxItemChars) {
+        files.push({
+          name: ent.name,
+          path: full,
+          bytes,
+          chars: txt.length,
+          omitted: true,
+          maxItemChars,
+          content: null,
+          omittedReason: `单文件内容超出响应预算（${txt.length} > ${maxItemChars} 字符），已整项省略以避免静默截断；完整内容已落盘于 path，请按需分段读取磁盘文件或调大 config.limits.maxItemChars / D_MAX_ITEM_CHARS。`,
+        });
+      } else {
+        files.push({ name: ent.name, path: full, bytes, content: txt });
+      }
     }
   } catch (e) {
     log(`读导出目录失败：${e.message}`);
   }
   return files;
+}
+
+function sha256Text(text) {
+  const clean = String(text == null ? '' : text).replace(/^\uFEFF/, '');
+  return crypto.createHash('sha256').update(clean, 'utf8').digest('hex');
+}
+
+function computeFilesHash(files, tag) {
+  if (!Array.isArray(files) || files.length === 0) return null;
+  if (files.some((f) => f && f.omitted === true)) return null;
+  const sorted = files.slice().sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0));
+  const h = crypto.createHash('sha256');
+  for (const f of sorted) {
+    h.update(String(f.name || ''), 'utf8');
+    h.update('\0', 'utf8');
+    h.update(String(f.content || '').replace(/^\uFEFF/, ''), 'utf8');
+    h.update('\0', 'utf8');
+  }
+  const hex = h.digest('hex');
+  return tag ? `${tag}:${hex}` : hex;
 }
 
 function normalizeBlockTarget(blockArg, groupArg) {
@@ -355,4 +405,7 @@ module.exports = {
   pickServerForVersion,
   resolveConnectVersion,
   isTolerableFailure,
+  resolveMaxItemChars,
+  sha256Text,
+  computeFilesHash,
 };

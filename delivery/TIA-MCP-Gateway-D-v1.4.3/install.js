@@ -15,6 +15,7 @@
 const fs = require('fs');
 const path = require('path');
 const os = require('os');
+const { spawnSync } = require('child_process');
 
 const ROOT = __dirname;
 const NODE = path.join(ROOT, 'gateway', 'runtime', 'node.exe');
@@ -1251,6 +1252,34 @@ function main() {
     else {
       warn('缺失：' + n);
       bad++;
+    }
+  }
+
+  if (process.platform === 'win32') {
+    const integrityTargets = [
+      ROOT,
+      path.join(ROOT, 'upstreams', 'b', 'runtime', 'v20', 'TiaMcpServer.exe'),
+      path.join(ROOT, 'upstreams', 'a', 'tia-portal-mcp.exe'),
+    ];
+    const lowPaths = [];
+    for (const t of integrityTargets) {
+      if (!exists(t)) continue;
+      try {
+        const res = spawnSync('icacls', [t], { windowsHide: true, encoding: 'utf8', timeout: 2000 });
+        const out = `${res.stdout || ''}\n${res.stderr || ''}`;
+        if (/Low Mandatory Level|低强制级别/i.test(out)) {
+          lowPaths.push(t);
+        }
+      } catch {}
+    }
+    if (lowPaths.length > 0) {
+      warn(`检测到 Low 完整性级别（可能导致 .NET 0x80131515 / 0xE0434352 闪退）：${lowPaths.join(', ')}`);
+      console.log('         请在 PowerShell 执行以下提权命令：');
+      console.log(`           icacls "${ROOT}" /grant "$env:USERNAME:(OI)(CI)F" /T /C`);
+      console.log(`           icacls "${ROOT}" /setintegritylevel "(OI)(CI)Medium" /T /C`);
+      bad++;
+    } else {
+      ok('文件完整性级别正常（非 Low 沙箱隔离）');
     }
   }
 

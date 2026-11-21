@@ -8,7 +8,8 @@ A unified Model Context Protocol (MCP) gateway bridging **Google Antigravity**, 
 
 - **PLCSIM Advanced V7.0 E2E**: **19/19 blocks passed** (`15` Golden SCL FB/FC + `4` LAD SimaticML XML blocks), **138/138 executed test cases passed**, `0` compile errors/warnings (`6ES7 513-1AM03-0AB0 V3.1`, verified via `sharp7-s7-102`).
 - **Offline Vector & Lint Gate**: `validate-vectors.js --strict` (`15` blocks, `135` cases / `236` steps, `0` errors/warnings, `0` known vector/block mismatches).
-- **Gateway & Installer Self-Checks**: Zero-dependency Node Gateway D + `install.js` supporting 10 AI hosts (`test-gateway-offline.js` 9/9, `test-lad-harness.js` 9/9).
+- **Gateway & Installer Self-Checks**: Zero-dependency Node Gateway D (`1+10` modules, Upstream B **`v2.7.11`**) + `install.js` supporting 10 AI hosts (`test-gateway-offline.js` **20/20**, `smoke-test.js` **87/87**, `test-lad-harness.js` **9/9**, `install.js --dry-run` **11/11**).
+- **Optional Companion Docs Server**: Tested alongside `siemens-docs-mcp` (`v0.2.0`) for live queries against `docs.tia.siemens.cloud`.
 - **Known Scope**: Automated E2E runs target TIA Portal **V20** + **PLCSIM Advanced V7.0** (S7-1500 virtual CPU); physical S7-1200 (`1214C`) hardware regression and full Factory I/O closed-loop E2E remain manual/future validation.
 
 ### Repository Layout
@@ -33,17 +34,17 @@ If you've ever tried automating Siemens TIA Portal via the Openness API, you kno
 
 ```text
 AI Client (Antigravity / Claude / Cursor / VS Code / Codex / Gemini CLI / WorkBuddy / opencode / DSH)
-        │  stdio (JSON-RPC MCP Protocol)
+        │  stdio (JSON-RPC MCP Protocol: Tools + Prompts)
         ▼
    ┌───────────┐
-   │ Gateway D │  15 curated d_* tools + d_call raw passthrough (1+5 modular zero-dep Node)
+   │ Gateway D │  16 d_* tools (10 in --read-only) + d_call + 4 MCP Prompts (1+10 zero-dep Node)
    └─────┬─────┘
-         ├── Upstream A   HTTP 127.0.0.1:8000   47 tools   (V15–V21.1)
-         └── Upstream B   stdio child process   238 tools  (V20/V21, default lite 65)
+         ├── Upstream A   HTTP 127.0.0.1:8000   47 tools                  (V15–V21.1)
+         └── Upstream B   stdio child process   238 tools (v2.7.11 lite65) (V20/V21)
 ```
 
-1. **Session, Port & Lock Arbitration**: Enforces cross-process exclusive locking (`active.lock`), zero-spawn registry/PublicAPI/Portal discovery (`d_doctor`, `d_versions`), Port 8000 occupancy fingerprinting (`probePort8000` with fail-closed protection unless `adoptExternal: true`), and lock-preserving `B -> A` pre-`OpenProject` infrastructure fallback (`d_connect`).
-2. **Unified Tool Surface (`d_*`) & `1+5` Architecture**: Zero external npm dependencies, organized into `gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks}.js`. Exposes 15 curated high-level tools plus `d_call` (which forwards non-`lite` B tools via `CallTool` — note B's `ToolBridge` still blocks `InvokeObject`/`InvokeService` with `allowWrite=true` under default `lite`).
+1. **Session, Port & Lock Arbitration**: Enforces cross-process exclusive locking (`active.lock`), zero-spawn registry/PublicAPI/Portal/integrity/assembly discovery (`d_doctor`, `d_versions`), Port 8000 occupancy fingerprinting (`probePort8000` with fail-closed protection unless `adoptExternal: true`), `TargetInvocationException` connect retry, and lock-preserving `B -> A` pre-`OpenProject` infrastructure fallback (`d_connect`).
+2. **Unified Tool Surface (`d_*`), Read-Only Mode & Presets (`1+10` Architecture)**: Zero external npm dependencies, organized into `gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts}.js`. Exposes 16 curated tools, 4 native MCP Workflow Prompts (`prompts/list`, `prompts/get`), plus `d_call` (which forwards non-`lite` B tools via `CallTool` — note B's `ToolBridge` still blocks `InvokeObject`/`InvokeService` with `allowWrite=true` under default `lite`). Supports `--read-only` / `D_READ_ONLY=1` / `config.readOnly` (propagated to B), `config.presets` schema locking (`project_file_path`, `plc`, `export_dir`), `OUTCOME_UNKNOWN` no-replay guard on mutating timeouts, unsafe export-path blocking, and structured `needs_user_action` diagnostics.
 3. **Transactional Block Writes & Atomic Finish (`d_write_block`, `d_save`, `d_finish`)**:
    - `d_write_block` previews a dry-run plan by default; on B `.scl` with `confirm: true`, it validates SCL declarations, exports a pre-delete SimaticML XML backup, enforces a `CompileAndDiagnosePlc` compilation gate, automatically rolls back via XML on failure, and writes `pending_recovery.json` if even rollback fails.
    - `d_save` and `d_finish` refuse to save over disk projects when `pending_recovery.json` exists (unless explicitly overridden via `allow_dirty_save: true` or cleared via `clear_pending_recovery: true` / successful rewrite), and `d_finish` requires 0 compilation errors before saving.
@@ -61,15 +62,16 @@ AI Client (Antigravity / Claude / Cursor / VS Code / Codex / Gemini CLI / WorkBu
 | `d_use` | Switch upstream engine (`a` / `b` / `c`) with automatic cleanup of the previous managed session. |
 | `d_connect` | Auto-route by version or `.apXX` path and attach/open project; supports pre-`OpenProject` `B -> A` fallback (`fallback: false` to disable). |
 | `d_tree` | Recursively read PLC device structure, block groups, and hardware layout. |
-| `d_read_block` | Read block logic (`DescribeBlockLogic` default on B, or `format: "s7dcl"` / `"xml"` / `"simaticml"`). On B `s7dcl`, automatically resolves subgroups via `GetBlocksWithHierarchy` (note native `ExportBlock` (`xml`) shares the root-only limitation when `group` is omitted, so pass `group` for subgroup `xml` reads); fails with clear XML guidance on V20 SCL blocks (`EngineeringNotSupportedException`) unless `fallback_to_xml: true`. |
-| `d_write_block` | Auto-BOM encoding + dry-run plan by default (`confirm: true` to execute). On B `.scl`, runs declaration check, XML backup, `CompileAndDiagnosePlc` gate, and auto-rollback; supports `group`, `res_content`, `overwrite`, `allow_ob_source`, `allow_unbacked_overwrite`, `allow_multi_block`, `on_compile_error`. |
+| `d_read_block` | Read block logic (`DescribeBlockLogic` default on B, or `format: "s7dcl"` / `"xml"` / `"simaticml"`). Returns `content_hash` (SHA-256 fingerprint with format prefix such as `xml:` / `s7dcl:` / `logic:` / `a:`) and `diskVerification` (rejects 0-byte or malformed `.xml`/`.s7res`); files exceeding `maxItemChars` (default 120k, `D_MAX_ITEM_CHARS`) are omitted whole (`omitted: true, content: null, content_hash: null`) instead of truncated. On B `s7dcl`, auto-resolves subgroups via `GetBlocksWithHierarchy`; fails with clear XML guidance on V20 SCL (`EngineeringNotSupportedException`) unless `fallback_to_xml: true`. |
+| `d_write_block` | Auto-BOM encoding + dry-run plan by default (`confirm: true` to execute). Supports `lad-spec` on both A & B (compiles LAD JSON to `.s7dcl` + `.s7res` on B with static anti-crash guards on self-feedback `wire#` and `%` absolute addresses) and `expected_hash` optimistic concurrency (`state_changed` guard; returns `written_source_hash` / `written_hash`). On B `.scl`, runs declaration check, XML backup, `CompileAndDiagnosePlc` gate, and auto-rollback. |
 | `d_compile` | Trigger PLC compilation and retrieve structured diagnostic errors (`CompileAndDiagnosePlc` on B). |
 | `d_save` | Save changes to the active TIA project; blocked if `pending_recovery.json` exists (`allow_dirty_save`, `clear_pending_recovery`). |
 | `d_offline` | Switch PLC session offline before block or hardware edits. |
-| `d_download` | Download compiled software changes to target PLC / PLCSIM (`confirm: true` required; explicit interface/IP, never guessed). On Upstream A, `target_interface` takes PLC IP (V15–V20) or interface name (V21, e.g. `PN/IE_1` / `1 X1`); on Upstream B, `target_interface` maps to `targetIpAddress` and must always be the PLC IP on both V20 and V21. |
+| `d_download` | Download compiled software changes to target PLC / PLCSIM (`confirm: true` required; explicit interface/IP, never guessed; supports optional password passthrough). On Upstream A, `target_interface` takes PLC IP (V15–V20) or interface name (V21, e.g. `PN/IE_1` / `1 X1`); on Upstream B, `target_interface` maps to `targetIpAddress` and must always be the PLC IP on both V20 and V21. |
 | `d_finish` | Atomic finalization: switch offline -> compile (requires 0 errors by default) -> save project (blocked if `pending_recovery.json` exists unless `allow_dirty_save: true`). |
+| `d_diag` | Unified diagnostics panel (`mode: all \| online \| plc_web \| audit`): aggregates (1) live TIA online state when connected, (2) optional Siemens PLC Web API (`/api/jsonrpc`, requires explicit `plc_ip`; only on CPUs exposing the JSON-RPC Web API such as S7-1500 / S7-1200 G2, not classic S7-1200 G1 `1214C`; supports `read_vars`, `browse_var`, `include_alarms`), and (3) local `pending_recovery.json` + `runtime/d.log` structured audit tail & `usageSummary`. Works even before `d_connect`. |
 | `d_list_tools` | Query visible tools and B's full 238-tool roster (`FindTools` when `filter` is provided). |
-| `d_call` | Forward arbitrary tool invocations directly to the active upstream (with optional `retries` backoff). |
+| `d_call` | Forward arbitrary tool invocations to the active upstream (`retries` backoff, but mutating timeouts trigger `OUTCOME_UNKNOWN` with no replay; guards against unsafe export paths; strips `.zap*` on A `archive_project`; attaches `needs_user_action` hints on failures). |
 
 ---
 

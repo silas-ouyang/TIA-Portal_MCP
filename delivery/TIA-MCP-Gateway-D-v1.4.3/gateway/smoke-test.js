@@ -508,7 +508,11 @@ process.stdin.on('data', async (d) => {
         continue;
       }
       rec({ phase: 'end', name });
-      reply(msg.id, textRes({ ok: true, tool: name, args }));
+      if (ctl.failTools && ctl.failTools[name]) {
+        reply(msg.id, textRes(ctl.failTools[name], true));
+      } else {
+        reply(msg.id, textRes({ ok: true, tool: name, args }));
+      }
     }
   }
 });
@@ -762,10 +766,10 @@ process.stdin.on('data', async (d) => {
 
     const tools = await c.rpc('tools/list', {});
     const names = (tools.result.tools || []).map((t) => t.name);
-    record('tools/list 数量 = 15', names.length === 15, names.join(','));
+    record('tools/list 数量 = 16', names.length === 16, names.join(','));
     record(
       '关键工具齐全',
-      ['d_status', 'd_call', 'd_connect', 'd_write_block', 'd_read_block', 'd_doctor', 'd_finish'].every((n) => names.includes(n)),
+      ['d_status', 'd_call', 'd_connect', 'd_write_block', 'd_read_block', 'd_doctor', 'd_finish', 'd_diag'].every((n) => names.includes(n)),
       ''
     );
 
@@ -779,15 +783,21 @@ process.stdin.on('data', async (d) => {
     const doc = parse(await c.call('d_doctor'));
     const port8000Chk = doc && Array.isArray(doc.checks) && doc.checks.find((x) => x.name === 'port-8000');
     const pendingChk = doc && Array.isArray(doc.checks) && doc.checks.find((x) => x.name === 'pending-recovery');
+    const integrityChk = doc && Array.isArray(doc.checks) && doc.checks.find((x) => x.name === 'integrity-level');
+    const assembliesChk = doc && Array.isArray(doc.checks) && doc.checks.find((x) => x.name === 'openness-assemblies');
     const validPortStatuses = new Set(['free', 'own_managed', 'own_orphan', 'foreign_mcp', 'foreign_non_mcp', 'excluded_by_os']);
     record(
-      'd_doctor 默认零拉起模式含合法 port-8000 与 pending-recovery 检查',
+      'd_doctor 默认零拉起模式含合法 port-8000 / pending-recovery / integrity-level / openness-assemblies 检查',
       !!doc &&
         doc.mode === 'fast' &&
         !!port8000Chk &&
         validPortStatuses.has(port8000Chk.status) &&
         !!pendingChk &&
-        pendingChk.ok === true,
+        pendingChk.ok === true &&
+        !!integrityChk &&
+        integrityChk.ok === true &&
+        !!assembliesChk &&
+        assembliesChk.ok === true,
       port8000Chk ? `port-8000=${port8000Chk.status}` : ''
     );
 
@@ -796,6 +806,35 @@ process.stdin.on('data', async (d) => {
       'd_versions 零进程探测到 V20',
       !!ver && ver.source === 'local-zero-process' && (ver.installed || []).some((v) => /^(?:V)?20/.test(String(v))),
       ver && ver.installed && ver.installed.join(',')
+    );
+
+    // d_diag 三模式离线行为：audit 仅审计段 / plc_web 缺 plc_ip 跳过 / online 未连接跳过
+    const dgAuditRes = await c.call('d_diag', { mode: 'audit', audit_limit: 5 });
+    const dgAudit = parse(dgAuditRes);
+    record(
+      'd_diag(mode=audit) 仅返回审计段（无 online 字段）',
+      !(dgAuditRes.result && dgAuditRes.result.isError) &&
+        !!dgAudit &&
+        dgAudit.mode === 'audit' &&
+        !!dgAudit.audit &&
+        typeof dgAudit.audit.totalLines === 'number' &&
+        dgAudit.audit.hasPendingRecovery === false &&
+        !('online' in dgAudit),
+      dgAudit && dgAudit.audit && `totalLines=${dgAudit.audit.totalLines}`
+    );
+
+    const dgWeb = parse(await c.call('d_diag', { mode: 'plc_web' }));
+    record(
+      'd_diag(mode=plc_web) 缺 plc_ip 时跳过并说明原因',
+      !!dgWeb && !!dgWeb.plcWeb && dgWeb.plcWeb.skipped === true,
+      dgWeb && dgWeb.plcWeb && dgWeb.plcWeb.reason
+    );
+
+    const dgOnline = parse(await c.call('d_diag', { mode: 'online' }));
+    record(
+      'd_diag(mode=online) 未连接 TIA 时 connected=false 且 skipped',
+      !!dgOnline && !!dgOnline.online && dgOnline.online.connected === false && dgOnline.online.skipped === true,
+      dgOnline && dgOnline.online && dgOnline.online.reason
     );
 
     const lt = parse(await c.call('d_list_tools', { server: 'b', filter: 'compile', limit: 5 }));
@@ -1617,6 +1656,112 @@ process.stdin.on('data', async (d) => {
         /多块顶层声明/.test(text(f14Blk)) &&
         !f14Mutating &&
         !(f14Allow.result && f14Allow.result.isError),
+      ''
+    );
+
+    // F15: expected_hash 乐观并发锁（d_read_block 取指纹 -> 陈旧 hash 拦截 -> 正确 hash 放行并回传 written_hash）
+    setCtl({ hierarchy: defaultHierarchy, blockInfo: { isConsistent: true } });
+    const f15Read = parse(await mFault.call('d_read_block', { block: 'FB_Target', format: 'xml' }));
+    const f15Mark = countCalls();
+    const f15Bad = await mFault.call('d_write_block', {
+      block: 'FB_Target',
+      format: 'scl',
+      content: SCL_TARGET,
+      expected_hash: 'xml:' + '0'.repeat(64),
+      confirm: true,
+    });
+    const f15BadBody = parse(f15Bad);
+    const f15BadMutating = readNewCalls(f15Mark).some((e) =>
+      ['DeletePlcBlock', 'ImportPlcExternalSource', 'GenerateBlocksFromExternalSource'].includes(e.name)
+    );
+    const f15Ok = await mFault.call('d_write_block', {
+      block: 'FB_Target',
+      format: 'scl',
+      content: SCL_TARGET,
+      expected_hash: f15Read && f15Read.content_hash,
+      confirm: true,
+    });
+    const f15OkBody = parse(f15Ok);
+    record(
+      'F15 expected_hash 乐观并发锁：陈旧指纹 state_changed 零破坏拦截，正确指纹放行并回传 written_hash',
+      !!f15Read &&
+        typeof f15Read.content_hash === 'string' &&
+        f15Read.content_hash.startsWith('xml:') &&
+        !!(f15Bad.result && f15Bad.result.isError) &&
+        !!f15BadBody &&
+        f15BadBody.reason === 'state_changed' &&
+        f15BadBody.phase === 'hash_check' &&
+        f15BadBody.actual_hash === f15Read.content_hash &&
+        !f15BadMutating &&
+        !(f15Ok.result && f15Ok.result.isError) &&
+        !!f15OkBody &&
+        typeof f15OkBody.written_source_hash === 'string' &&
+        typeof f15OkBody.written_hash === 'string' &&
+        f15OkBody.written_hash.startsWith('xml:'),
+      f15BadBody && `bad=${f15BadBody.reason}/${f15BadBody.phase}`
+    );
+
+    // F16: d_write_block(format='lad-spec') 在 Mock B 上干跑产出 .s7dcl + .s7res 且 confirm:true 调 ImportFromDocuments
+    setCtl({ hierarchy: defaultHierarchy });
+    const f16Spec = JSON.stringify({
+      kind: 'FB',
+      interface: { input: { Start: 'Bool' }, output: { Run: 'Bool' } },
+      networks: [{ rungs: [{ steps: [{ contact: '#Start' }, { coil: '#Run' }] }] }],
+    });
+    const f16Dry = parse(await mFault.call('d_write_block', { block: 'FB_LadSpec', format: 'lad-spec', content: f16Spec }));
+    const f16Exec = parse(
+      await mFault.call('d_write_block', { block: 'FB_LadSpec', format: 'lad-spec', content: f16Spec, confirm: true })
+    );
+    record(
+      'F16 d_write_block(lad-spec) 在 B 上干跑生成 .s7dcl+.s7res 且 confirm:true 执行 ImportFromDocuments',
+      !!f16Dry &&
+        !!f16Dry.prepared &&
+        !!f16Dry.resFile &&
+        f16Dry.plan[0].tool === 'ImportFromDocuments' &&
+        !!f16Exec &&
+        f16Exec.executed === true &&
+        f16Exec.steps[0].tool === 'ImportFromDocuments',
+      ''
+    );
+
+    // F17: d_write_block(format='s7dcl') 遇自反馈 wire# 或内联中文标题在 preflight 零调用阻断
+    const f17Mark = countCalls();
+    const f17Loop = await mFault.call('d_write_block', {
+      block: 'FC_BadWire',
+      format: 's7dcl',
+      content:
+        'FUNCTION "FC_BadWire" : Void\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#w1\nContact("A")\nEND_RUNG wire#w1\nEND_NETWORK\nEND_FUNCTION\n',
+      confirm: true,
+    });
+    const f17Zh = await mFault.call('d_write_block', {
+      block: 'FC_BadTitle',
+      format: 's7dcl',
+      content:
+        'FUNCTION "FC_BadTitle" : Void\n{ S7_Language := "LAD"; S7_NetworkTitle := "中文标题" }\nNETWORK\nRUNG wire#powerrail\nContact("A")\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION\n',
+      confirm: true,
+    });
+    const f17UpstreamCalls = readNewCalls(f17Mark);
+    record(
+      'F17 d_write_block(s7dcl) 自反馈 wire# 与内联中文标题在 preflight 零调用阻断',
+      !!(f17Loop.result && f17Loop.result.isError) &&
+        /自反馈/.test(text(f17Loop)) &&
+        !!(f17Zh.result && f17Zh.result.isError) &&
+        /S7_NetworkTitle/.test(text(f17Zh)) &&
+        f17UpstreamCalls.length === 0,
+      ''
+    );
+
+    // F18: d_call 遇到 "The device is not trusted" 返回 needs_user_action=true & code=trust_plc_certificate
+    setCtl({ failTools: { GoOnline: 'Changing to online mode failed: The device is not trusted.' } });
+    const f18Res = await mFault.call('d_call', { server: 'b', tool: 'GoOnline', arguments: { softwarePath: 'PLC' } });
+    const f18Body = parse(f18Res);
+    record(
+      'F18 d_call 透传未受信任证书失败自动附加 needs_user_action (trust_plc_certificate)',
+      !!(f18Res.result && f18Res.result.isError) &&
+        !!f18Body &&
+        f18Body.needs_user_action === true &&
+        !!f18Body.user_action &&
+        f18Body.user_action.code === 'trust_plc_certificate',
       ''
     );
 

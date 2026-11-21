@@ -9,13 +9,18 @@
  *  - 自管生命周期：A 的 HTTP 服务由网关拉起，B/C 用 stdio 子进程，退出时统一回收。
  *  - 版本路由：V15–V19 只能走 A；V20/V21 优先 B；V21 且装了 C 才放开 C。
  *
- * 模块结构（1+5 零第三方依赖）：
- *  - gateway.js       薄入口：状态持有（active/upstreams/callQueue）、TOOLS、轻量处理器与 MCP 调度
- *  - lib/utils.js     无状态常量与纯函数
- *  - lib/upstreams.js HTTP / stdio 上游客户端与进程树回收
- *  - lib/lock.js      跨进程独占锁（active.lock）与运行期目录 / 审计日志
- *  - lib/connect.js   环境体检、版本探测与连接路由
- *  - lib/blocks.js    块读写与多步计划执行器
+ * 模块结构（1+10 零第三方依赖）：
+ *  - gateway.js          薄入口：状态持有（active/upstreams/callQueue）、TOOLS、轻量处理器与 MCP 调度
+ *  - lib/utils.js        无状态常量与纯函数
+ *  - lib/upstreams.js    HTTP / stdio 上游客户端与进程树回收
+ *  - lib/lock.js         跨进程独占锁（active.lock）与运行期目录 / 审计日志
+ *  - lib/connect.js      环境体检、版本探测与连接路由
+ *  - lib/blocks.js       块读写与多步计划执行器
+ *  - lib/diag.js         统一诊断面板（online / PLC Web API / d.log 审计）
+ *  - lib/user_actions.js 结构化人工介入错误分类器
+ *  - lib/lad_builder.js  LAD JSON -> .s7dcl 编译器与防崩静态守卫
+ *  - lib/safety.js       只读模式、绑定预设、OUTCOME_UNKNOWN、危险路径与落盘校验
+ *  - lib/prompts.js      标准 MCP Workflow Prompts（prompts/list, prompts/get）
  */
 
 const {
@@ -40,6 +45,8 @@ const {
   normalizeBlockTarget,
   resolveConnectVersion,
   isTolerableFailure,
+  resolveMaxItemChars,
+  computeFilesHash,
 } = require('./lib/utils');
 const { buildUpstream, resolveName, probePort8000 } = require('./lib/upstreams');
 const { createLockManager } = require('./lib/lock');
@@ -49,6 +56,8 @@ const {
   resolveAutoVersion,
   routeCandidates,
   isBInfraFallbackError,
+  isTransientConnectBusyError,
+  checkIntegrityAndAssemblies,
   setProbeLocalTiaMock,
   resetProbeLocalTiaCache,
 } = require('./lib/connect');
@@ -59,7 +68,39 @@ const {
   decideBackupPolicy,
   checkSclCompileDiagnostics,
   isEngineeringNotSupportedError,
+  renderLadBlock,
+  validateLadSpec,
+  validateS7dclSource,
 } = require('./lib/blocks');
+const {
+  createDiagHandler,
+  queryPlcWebDiagnostics,
+  readAuditTail,
+} = require('./lib/diag');
+const {
+  explainMessage,
+  explainAny,
+  formatUserMessage,
+  attachUserAction,
+  enrichFailureResult,
+} = require('./lib/user_actions');
+const {
+  READ_ONLY_BLOCKED_TOOLS,
+  isReadOnlyMode,
+  isMutatingUpstreamTool,
+  checkReadOnlyGate,
+  normalizePresets,
+  applyBindingPresets,
+  isOutcomeUnknownError,
+  buildOutcomeUnknownPayload,
+  validateSafeOutputPath,
+  checkCallOutputPaths,
+  verifyExportedFiles,
+} = require('./lib/safety');
+const { listPrompts, getPrompt } = require('./lib/prompts');
+
+const READ_ONLY = isReadOnlyMode(config, process.env, process.argv);
+const PRESETS = normalizePresets(config);
 
 /* ------------------------------------------------------------------ */
 /* 网关状态与锁管理器                                                  */
@@ -88,6 +129,7 @@ const {
   RUNTIME_DIR,
   OUTBOX_DIR,
   INBOX_DIR,
+  LOG_PATH,
   audit,
   readLock,
   lockIsStale,
@@ -177,223 +219,312 @@ async function callAnyTool(up, tool, args, timeoutMs) {
 /* 工具定义                                                            */
 /* ------------------------------------------------------------------ */
 
-const TOOLS = [
-  {
-    name: 'd_status',
-    description:
-      '查看网关状态：哪些上游已启动、当前独占连接的是谁、各自工具数与版本。任何 TIA 任务的第一步建议先调这个。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'd_doctor',
-    description:
-      '一次性体检：独占锁状态、pending_recovery 状态、端口 8000 守卫、零进程注册表探测已装 TIA 版本、Openness 组权限、B/C 运行时。默认快速零拉起，传 deep:true 才实起 A。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        deep: { type: 'boolean', description: '是否真正启动 A 进行深探（默认 false）' },
-        refresh: { type: 'boolean', description: '是否跳过 60s 本地探测缓存强刷' },
-        with_server_info: { type: 'boolean', description: '端口 8000 若被 MCP 占用，是否探测其 serverInfo（配对 DELETE 清理会话）' },
-        clear_pending_recovery: { type: 'boolean', description: '人工确认已从备份 XML 恢复后，清除 pending_recovery.json 锁定' },
-      },
-      additionalProperties: false,
+function formatPreferenceHint(cfg) {
+  const pref = cfg && cfg.preferences && typeof cfg.preferences === 'object' ? cfg.preferences : null;
+  if (!pref) return '';
+  const parts = [];
+  if (pref.preferredLanguage) parts.push(`默认语言=${pref.preferredLanguage}`);
+  if (pref.preferredBlock) parts.push(`默认块架构=${pref.preferredBlock}`);
+  if (pref.note) parts.push(String(pref.note).trim());
+  return parts.length > 0 ? ` 【配置偏好】${parts.join('；')}` : '';
+}
+
+function buildTools(cfg = config, opts = {}) {
+  const prefHint = formatPreferenceHint(cfg);
+  const readOnly = opts.readOnly !== undefined ? !!opts.readOnly : isReadOnlyMode(cfg, process.env, []);
+  const presets = normalizePresets(cfg);
+  const tools = [
+    {
+      name: 'd_status',
+      description:
+        '查看网关状态：哪些上游已启动、当前独占连接的是谁、各自工具数与版本。任何 TIA 任务的第一步建议先调这个。',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
     },
-  },
-  {
-    name: 'd_versions',
-    description: '零进程探测本机安装了哪些 TIA Portal 版本（优先注册表/PublicAPI/运行进程），并给出各版本可用的上游（A/B/C）。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        refresh: { type: 'boolean', description: '是否跳过 60s 本地探测缓存强刷' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_use',
-    description: '强制切换当前独占的上游（a/b/c）。会自动断开上一个，避免两个进程同时占用 TIA Openness 会话。',
-    inputSchema: {
-      type: 'object',
-      properties: { server: { type: 'string', enum: ['a', 'b', 'c'] } },
-      required: ['server'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_list_tools',
-    description:
-      '列出某个上游的工具。B 上带 filter 时会同时查 lite 档和全量 238 个（走 FindTools），不会漏掉 L2 工具。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        server: { type: 'string', enum: ['a', 'b', 'c'] },
-        filter: { type: 'string' },
-        limit: { type: 'integer', minimum: 1, maximum: 300 },
-      },
-      required: ['server'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_call',
-    description:
-      '透传调用任意上游的任意工具，保证 ABC 有的能力 D 全有。B 上不在 lite 档的工具会自动走 CallTool 转发。不确定工具名时先 d_list_tools。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        server: { type: 'string', enum: ['a', 'b', 'c'] },
-        tool: { type: 'string' },
-        arguments: { type: 'object' },
-        timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
-        retries: { type: 'integer', minimum: 0, maximum: 5, description: '传输层失败时的重试次数（指数退避）' },
-      },
-      required: ['server', 'tool'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_connect',
-    description:
-      '按版本自动选上游并连接 TIA。V15–V19 走 A；V20/V21 优先 B，B 启动/Openness 基础设施不可用且未进入 OpenProject 时自动保锁回落 A。传 project_file_path 自动推断版本并打开/附着工程。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        version: { type: 'string', description: 'auto | 16 | 20 | 21 | V20 …' },
-        project_file_path: { type: 'string' },
-        plc_name: { type: 'string' },
-        fallback: { type: 'boolean', description: 'B 基础设施不可用时是否自动回落 A（默认 true）' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_tree',
-    description: '读取当前工程结构（A: get_plc_inventory / B: GetProjectTree / C: browse_project_tree）。',
-    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
-  },
-  {
-    name: 'd_read_block',
-    description:
-      '读一个块的逻辑。B 默认用 DescribeBlockLogic；传 format=s7dcl 时自动定位子组并导出读取，若为 SCL/混合块且 V20 不支持则默认报错引导改用 xml（或传 fallback_to_xml:true 回退 XML）；A 走导出到独立目录再整目录读回。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        block: { type: 'string', description: '块名或 Group/Sub/Name' },
-        group: { type: 'string', description: '可选：块所在分组路径（未传且 B 走 s7dcl 时会自动检索层次树）' },
-        plc: { type: 'string', description: 'PLC 软件路径，默认 PLC' },
-        format: { type: 'string', description: '导出格式：A 默认 simaticml（可传 xml）；B 默认逻辑骨架，传 s7dcl 或 xml 则导出文件读回' },
-        fallback_to_xml: { type: 'boolean', description: 'B 传 format=s7dcl 命中 EngineeringNotSupportedException 时是否回退 ExportBlock(xml)，默认 false' },
-      },
-      required: ['block'],
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_write_block',
-    description:
-      '写一个块。网关按博途编码规则落盘（.scl 含中文加 BOM、.s7dcl/.s7res/.xml 一律 BOM）。B 侧 .scl confirm:true 走事务保护（声明名校验+XML 备份+CompileAndDiagnosePlc 编译门+失败自动 XML 回滚）。默认只返回计划，confirm:true 才真正写入。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        block: { type: 'string', description: '块名或 Group/Sub/Name' },
-        format: { type: 'string', enum: ['scl', 's7dcl', 'xml', 'lad-spec'] },
-        content: { type: 'string', description: '块源码文本' },
-        source_path: { type: 'string', description: '或者给一个已有文件的绝对路径' },
-        res_content: { type: 'string', description: 's7dcl 的多语言资源文件内容（含标题/中文注释时必须给）' },
-        plc: { type: 'string' },
-        group: { type: 'string', description: '目标块组路径' },
-        overwrite: { type: 'boolean', description: '覆盖已存在的块，默认 true' },
-        allow_ob_source: {
-          type: 'boolean',
-          description: 'A 上允许用外部源写 OB（默认 false，A 会拒绝，因为会静默丢优化块访问属性）',
+    {
+      name: 'd_doctor',
+      description:
+        '一次性体检：独占锁状态、pending_recovery 状态、端口 8000 守卫、零进程注册表探测已装 TIA 版本、Openness 组权限、完整性级别 / Openness 程序集文件、B/C 运行时。默认快速零拉起，传 deep:true 才实起 A。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          deep: { type: 'boolean', description: '是否真正启动 A 进行深探（默认 false）' },
+          refresh: { type: 'boolean', description: '是否跳过 60s 本地探测缓存强刷' },
+          with_server_info: { type: 'boolean', description: '端口 8000 若被 MCP 占用，是否探测其 serverInfo（配对 DELETE 清理会话）' },
+          clear_pending_recovery: { type: 'boolean', description: '人工确认已从备份 XML 恢复后，清除 pending_recovery.json 锁定' },
         },
-        allow_unbacked_overwrite: {
-          type: 'boolean',
-          description: 'B 上旧块 IsConsistent=false 无法导出备份时，是否显式允许无备份强制覆盖（默认 false，fail-closed）',
-        },
-        allow_multi_block: {
-          type: 'boolean',
-          description: '单份 .scl 含多个顶层块/TYPE 声明时是否允许写入（默认 false）',
-        },
-        on_compile_error: {
-          type: 'string',
-          enum: ['rollback', 'keep'],
-          description: 'B 侧 .scl 编译门发现目标块报错时的处置：rollback（默认自动回滚原块）或 keep（保留新块）',
-        },
-        confirm: { type: 'boolean', description: '必须显式 true 才真正写入' },
+        additionalProperties: false,
       },
-      required: ['block', 'format'],
-      additionalProperties: false,
     },
-  },
-  {
-    name: 'd_compile',
-    description: '编译并返回诊断（A: compile_plc / B: CompileAndDiagnosePlc / C: compile_check）。',
-    inputSchema: {
-      type: 'object',
-      properties: { plc: { type: 'string' } },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_save',
-    description: '保存工程（A: save_project / B: SaveProject / C: save_project）。若存在 pending_recovery.json 默认阻断以免覆盖磁盘旧块。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        allow_dirty_save: { type: 'boolean', description: '存在未恢复块事务时是否强制保存（默认 false）' },
-        clear_pending_recovery: { type: 'boolean', description: '保存前先清除 pending_recovery.json（仅在已手工恢复后使用）' },
-      },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_offline',
-    description: '转离线（A: go_offline / B: GoOffline）。写块、改硬件前必须离线。',
-    inputSchema: {
-      type: 'object',
-      properties: { plc: { type: 'string' } },
-      additionalProperties: false,
-    },
-  },
-  {
-    name: 'd_download',
-    description:
-      '下载到 PLC。只支持 A/B。网卡、目标接口、PLC IP 必须由用户明确提供，网关不会猜。注意：A 上 target_interface 填 PLC IP（V15–V20）或接口名（V21）；B 上 target_interface 必须是 PLC IP。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        pc_interface_type: { type: 'string', description: '仅 A 需要' },
-        pc_interface_name: { type: 'string' },
-        target_interface: { type: 'string', description: 'A(V15-V20)/B: PLC IP；A(V21): 接口名' },
-        plc: { type: 'string' },
-        allow_physical_plc: {
-          type: 'boolean',
-          description: 'A 必填：默认 false 会拒绝下载到真机，确认要写实体 PLC 时传 true',
+    {
+      name: 'd_versions',
+      description: '零进程探测本机安装了哪些 TIA Portal 版本（优先注册表/PublicAPI/运行进程），并给出各版本可用的上游（A/B/C）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          refresh: { type: 'boolean', description: '是否跳过 60s 本地探测缓存强刷' },
         },
-        allow_cpu_stop: { type: 'boolean', description: 'A/B：允许下载时停机（B 对应 stopBeforeDownload）' },
-        start_cpu_after_download: { type: 'boolean', description: 'A/B：下载后启动 CPU（B 对应 startAfterDownload）' },
-        confirm: { type: 'boolean', description: '必须显式 true 才会真正下载' },
+        additionalProperties: false,
       },
-      additionalProperties: false,
     },
-  },
-  {
-    name: 'd_finish',
-    description:
-      '收尾三连：转离线 → 编译（要求 0 错）→ 保存。无人值守流程的固定收尾动作，编译判据按结构化字段解析，任一步失败（或存在 pending_recovery.json 未清理）会停在原地并报告。',
-    inputSchema: {
-      type: 'object',
-      properties: {
-        plc: { type: 'string' },
-        requireZeroErrors: { type: 'boolean', description: '默认 true，编译有错则不保存' },
-        allow_dirty_save: { type: 'boolean', description: '存在未恢复块事务时是否强制允许继续保存（默认 false）' },
+    {
+      name: 'd_use',
+      description: '强制切换当前独占的上游（a/b/c）。会自动断开上一个，避免两个进程同时占用 TIA Openness 会话。',
+      inputSchema: {
+        type: 'object',
+        properties: { server: { type: 'string', enum: ['a', 'b', 'c'] } },
+        required: ['server'],
+        additionalProperties: false,
       },
-      additionalProperties: false,
     },
-  },
-];
+    {
+      name: 'd_list_tools',
+      description:
+        '列出某个上游的工具。B 上带 filter 时会同时查 lite 档和全量 238 个（走 FindTools），不会漏掉 L2 工具。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          server: { type: 'string', enum: ['a', 'b', 'c'] },
+          filter: { type: 'string' },
+          limit: { type: 'integer', minimum: 1, maximum: 300 },
+        },
+        required: ['server'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_call',
+      description:
+        '透传调用任意上游的任意工具，保证 ABC 有的能力 D 全有。B 上不在 lite 档的工具会自动走 CallTool 转发。不确定工具名时先 d_list_tools。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          server: { type: 'string', enum: ['a', 'b', 'c'] },
+          tool: { type: 'string' },
+          arguments: { type: 'object' },
+          timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
+          retries: { type: 'integer', minimum: 0, maximum: 5, description: '传输层失败时的重试次数（指数退避）' },
+        },
+        required: ['server', 'tool'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_connect',
+      description:
+        '按版本自动选上游并连接 TIA。V15–V19 走 A；V20/V21 优先 B，B 启动/Openness 基础设施不可用且未进入 OpenProject 时自动保锁回落 A。传 project_file_path 自动推断版本并打开/附着工程。' +
+        prefHint,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          version: { type: 'string', description: 'auto | 16 | 20 | 21 | V20 …' },
+          project_file_path: { type: 'string' },
+          plc_name: { type: 'string' },
+          fallback: { type: 'boolean', description: 'B 基础设施不可用时是否自动回落 A（默认 true）' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_tree',
+      description: '读取当前工程结构（A: get_plc_inventory / B: GetProjectTree / C: browse_project_tree）。',
+      inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    },
+    {
+      name: 'd_read_block',
+      description:
+        '读一个块的逻辑并返回 content_hash（乐观并发锁指纹）。B 默认用 DescribeBlockLogic；传 format=s7dcl 时自动定位子组并导出读取，若为 SCL/混合块且 V20 不支持则默认报错引导改用 xml（或传 fallback_to_xml:true 回退 XML）；A 走导出到独立目录再整目录读回。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          block: { type: 'string', description: '块名或 Group/Sub/Name' },
+          group: { type: 'string', description: '可选：块所在分组路径（未传且 B 走 s7dcl 时会自动检索层次树）' },
+          plc: { type: 'string', description: 'PLC 软件路径，默认 PLC' },
+          format: { type: 'string', description: '导出格式：A 默认 simaticml（可传 xml）；B 默认逻辑骨架，传 s7dcl 或 xml 则导出文件读回' },
+          fallback_to_xml: { type: 'boolean', description: 'B 传 format=s7dcl 命中 EngineeringNotSupportedException 时是否回退 ExportBlock(xml)，默认 false' },
+        },
+        required: ['block'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_write_block',
+      description:
+        '写一个块。网关按博途编码规则落盘（.scl 含中文加 BOM、.s7dcl/.s7res/.xml 一律 BOM）。支持 expected_hash 乐观并发校验（来自 d_read_block.content_hash 或 "absent"），不匹配时返回 state_changed 拦截写入。lad-spec 现已同时支持 A 与 B（自动编译为 .s7dcl+.s7res），.s7dcl/.lad-spec 内置自反馈防崩溃与 % 绝对地址静态校验。B 侧 .scl confirm:true 走事务保护（声明名校验+XML 备份+CompileAndDiagnosePlc 编译门+失败自动 XML 回滚）。默认只返回计划，confirm:true 才真正写入。' +
+        prefHint,
+      inputSchema: {
+        type: 'object',
+        properties: {
+          block: { type: 'string', description: '块名或 Group/Sub/Name' },
+          format: { type: 'string', enum: ['scl', 's7dcl', 'xml', 'lad-spec'] },
+          content: { type: 'string', description: '块源码文本' },
+          source_path: { type: 'string', description: '或者给一个已有文件的绝对路径' },
+          res_content: { type: 'string', description: 's7dcl 的多语言资源文件内容（含标题/中文注释时必须给）' },
+          plc: { type: 'string' },
+          group: { type: 'string', description: '目标块组路径' },
+          overwrite: { type: 'boolean', description: '覆盖已存在的块，默认 true' },
+          expected_hash: {
+            type: 'string',
+            description: '乐观并发锁校验：传入 d_read_block 返回的 content_hash，或 "absent"（要求块尚不存在）；不匹配则按 state_changed 拒绝写入',
+          },
+          allow_ob_source: {
+            type: 'boolean',
+            description: 'A 上允许用外部源写 OB（默认 false，A 会拒绝，因为会静默丢优化块访问属性）',
+          },
+          allow_unbacked_overwrite: {
+            type: 'boolean',
+            description: 'B 上旧块 IsConsistent=false 无法导出备份时，是否显式允许无备份强制覆盖（默认 false，fail-closed）',
+          },
+          allow_multi_block: {
+            type: 'boolean',
+            description: '单份 .scl 含多个顶层块/TYPE 声明时是否允许写入（默认 false）',
+          },
+          on_compile_error: {
+            type: 'string',
+            enum: ['rollback', 'keep'],
+            description: 'B 侧 .scl 编译门发现目标块报错时的处置：rollback（默认自动回滚原块）或 keep（保留新块）',
+          },
+          confirm: { type: 'boolean', description: '必须显式 true 才真正写入' },
+        },
+        required: ['block', 'format'],
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_compile',
+      description: '编译并返回诊断（A: compile_plc / B: CompileAndDiagnosePlc / C: compile_check）。',
+      inputSchema: {
+        type: 'object',
+        properties: { plc: { type: 'string' } },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_save',
+      description: '保存工程（A: save_project / B: SaveProject / C: save_project）。若存在 pending_recovery.json 默认阻断以免覆盖磁盘旧块。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          allow_dirty_save: { type: 'boolean', description: '存在未恢复块事务时是否强制保存（默认 false）' },
+          clear_pending_recovery: { type: 'boolean', description: '保存前先清除 pending_recovery.json（仅在已手工恢复后使用）' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_offline',
+      description: '转离线（A: go_offline / B: GoOffline）。写块、改硬件前必须离线。',
+      inputSchema: {
+        type: 'object',
+        properties: { plc: { type: 'string' } },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_download',
+      description:
+        '下载到 PLC。只支持 A/B。网卡、目标接口、PLC IP 必须由用户明确提供，网关不会猜。注意：A 上 target_interface 填 PLC IP（V15–V20）或接口名（V21）；B 上 target_interface 必须是 PLC IP。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          pc_interface_type: { type: 'string', description: '仅 A 需要' },
+          pc_interface_name: { type: 'string' },
+          target_interface: { type: 'string', description: 'A(V15-V20)/B: PLC IP；A(V21): 接口名' },
+          plc: { type: 'string' },
+          allow_physical_plc: {
+            type: 'boolean',
+            description: 'A 必填：默认 false 会拒绝下载到真机，确认要写实体 PLC 时传 true',
+          },
+          allow_cpu_stop: { type: 'boolean', description: 'A/B：允许下载时停机（B 对应 stopBeforeDownload）' },
+          start_cpu_after_download: { type: 'boolean', description: 'A/B：下载后启动 CPU（B 对应 startAfterDownload）' },
+          password: { type: 'string', description: '可选：B 上 DownloadToPlc 的保护密码（仅由用户显式提供，绝不猜测、不落盘不回显）' },
+          plc_master_secret_password: { type: 'string', description: '可选：机密 PLC 组态数据密码（仅由用户显式提供，绝不猜测、不落盘不回显）' },
+          module_read_password: { type: 'string', description: '可选：模块读保护密码（仅支持该参数的上游透传，绝不猜测）' },
+          module_write_password: { type: 'string', description: '可选：模块写保护密码（仅支持该参数的上游透传，绝不猜测）' },
+          confirm: { type: 'boolean', description: '必须显式 true 才会真正下载' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_finish',
+      description:
+        '收尾三连：转离线 → 编译（要求 0 错）→ 保存。无人值守流程的固定收尾动作，编译判据按结构化字段解析，任一步失败（或存在 pending_recovery.json 未清理）会停在原地并报告。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          plc: { type: 'string' },
+          requireZeroErrors: { type: 'boolean', description: '默认 true，编译有错则不保存' },
+          allow_dirty_save: { type: 'boolean', description: '存在未恢复块事务时是否强制允许继续保存（默认 false）' },
+        },
+        additionalProperties: false,
+      },
+    },
+    {
+      name: 'd_diag',
+      description:
+        '统一诊断面板：聚合 (1) 当前 TIA 上游在线状态（若已连接）；(2) 可选 PLC Web API（/api/jsonrpc）CPU 模式与诊断缓冲区（需显式传入 plc_ip，仿 s7-mcp-bridge）；(3) 本地 pending_recovery.json 与 runtime/d.log 结构化日志尾部。无需先 d_connect 即可查日志或直连 PLC Web API。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          mode: { type: 'string', enum: ['all', 'online', 'plc_web', 'audit'], description: '诊断范围，默认 all' },
+          plc: { type: 'string', description: 'online 模式下可选 PLC 名称/软件路径' },
+          plc_ip: { type: 'string', description: '可选：PLC IP 或 host[:port]，传入才调用 https://<plc_ip>/api/jsonrpc' },
+          username: { type: 'string', description: '可选：PLC Web API 用户名' },
+          password: { type: 'string', description: '可选：PLC Web API 密码（不落盘、不回显）' },
+          allow_insecure_tls: { type: 'boolean', description: '是否允许 PLC/PLCSIM 自签名 HTTPS 证书（默认 false）' },
+          buffer_count: { type: 'integer', description: 'DiagnosticBuffer.Browse 返回条数（1-100，默认 20）' },
+          language: { type: 'string', description: '诊断文本语言（默认 en-US）' },
+          read_vars: {
+            type: 'array',
+            items: { type: 'string' },
+            description: '可选（plc_web）：PLC Web API PlcProgram.Read 按符号直读实时变量数组（最多 50 个，如 "\"DB_Data\".Speed"）',
+          },
+          browse_var: {
+            type: 'string',
+            description: '可选（plc_web）：PLC Web API PlcProgram.Browse 浏览节点（传 "" 浏览根或传变量/DB 名）',
+          },
+          include_alarms: {
+            type: 'boolean',
+            description: '可选（plc_web）：是否调用 Alarms.Browse 获取活动报警（默认 false）',
+          },
+          audit_limit: { type: 'integer', description: '读取 runtime/d.log 最近条数（1-200，默认 30）' },
+          audit_event: { type: 'string', description: '按 event 过滤日志（如 write / finish / doctor）' },
+        },
+        additionalProperties: false,
+      },
+    },
+  ];
+
+  const plcLockedTools = new Set([
+    'd_connect',
+    'd_read_block',
+    'd_write_block',
+    'd_compile',
+    'd_offline',
+    'd_download',
+    'd_finish',
+    'd_diag',
+  ]);
+
+  for (const t of tools) {
+    if (presets.project_file_path && t.name === 'd_connect' && t.inputSchema && t.inputSchema.properties) {
+      delete t.inputSchema.properties.project_file_path;
+      t.description += ` 【绑定预设】project_file_path=${presets.project_file_path}`;
+    }
+    if (presets.plc && plcLockedTools.has(t.name) && t.inputSchema && t.inputSchema.properties) {
+      delete t.inputSchema.properties.plc;
+      delete t.inputSchema.properties.plc_name;
+      t.description += ` 【绑定预设】plc=${presets.plc}`;
+    }
+    if (presets.export_dir && t.name === 'd_read_block') {
+      t.description += ` 【绑定预设】export_dir=${presets.export_dir}`;
+    }
+  }
+
+  return readOnly ? tools.filter((t) => !READ_ONLY_BLOCKED_TOOLS.has(t.name)) : tools;
+}
+
+const TOOLS = buildTools(config, { readOnly: READ_ONLY });
 
 /* ------------------------------------------------------------------ */
 /* 工具实现                                                            */
@@ -419,6 +550,8 @@ function statusSnapshot() {
   const lock = readLock();
   return {
     active,
+    readOnly: READ_ONLY,
+    presets: Object.keys(PRESETS).length ? PRESETS : null,
     lock: lock ? { pid: lock.pid, server: lock.server, mine: lock.pid === process.pid, stale: lockIsStale(lock) } : null,
     pendingRecovery: readPendingRecovery(),
     upstreams: rows,
@@ -487,22 +620,65 @@ async function handleListTools(args = {}) {
 async function handleCall(args) {
   const name = resolveName(args.server, upstreams);
   if (!name) return fail(`未知 server：${args.server}`);
+
+  let callArgs = args.arguments && typeof args.arguments === 'object' ? { ...args.arguments } : {};
+  const roGate = checkReadOnlyGate('d_call', { tool: args.tool, arguments: callArgs }, { readOnly: READ_ONLY });
+  if (!roGate.allowed) {
+    audit({ event: 'call', server: name, tool: args.tool, ok: false, blocked: 'read_only' });
+    return fail(roGate.reason, { read_only_blocked: true, server: name, tool: args.tool });
+  }
+
+  const pathCheck = checkCallOutputPaths(args.tool, callArgs);
+  if (!pathCheck.ok) {
+    audit({ event: 'call', server: name, tool: args.tool, ok: false, blocked: 'unsafe_path', field: pathCheck.field });
+    return fail(`不安全的输出路径（${pathCheck.field}）：${pathCheck.reason}`, {
+      unsafe_path: true,
+      server: name,
+      tool: args.tool,
+      field: pathCheck.field,
+      path: pathCheck.path,
+    });
+  }
+
   let { up } = await setActive(name);
+
+  if (name === 'a' && args.tool === 'archive_project' && typeof callArgs.archive_name === 'string') {
+    const stripped = callArgs.archive_name.trim().replace(/\.(?:zap(?:15_1|\d{2})?)$/i, '');
+    if (stripped) callArgs.archive_name = stripped;
+  }
 
   const retries = Number.isInteger(args.retries) ? args.retries : 0;
   const timeoutMs = args.timeoutMs || 900000;
   const started = Date.now();
   let lastErr = null;
+  const mutatingCall = isMutatingUpstreamTool(args.tool, callArgs);
   for (let attempt = 0; attempt <= retries; attempt++) {
     ensureLockOwnership();
     try {
       if (!up.ready) up = await ensureUpstream(name, up.activeVariant);
-      const res = await callAnyTool(up, args.tool, args.arguments || {}, timeoutMs);
+      const rawRes = await callAnyTool(up, args.tool, callArgs, timeoutMs);
+      const res = enrichFailureResult(rawRes, { textOf, isToolFailure, parseLoose });
       audit({ event: 'call', server: name, tool: args.tool, ok: !(res && res.isError), ms: Date.now() - started, attempt });
       return res;
     } catch (e) {
       lastErr = e;
-      audit({ event: 'call', server: name, tool: args.tool, ok: false, ms: Date.now() - started, attempt, error: e.message });
+      const unknownOutcome = mutatingCall && isOutcomeUnknownError(e);
+      audit({
+        event: 'call',
+        server: name,
+        tool: args.tool,
+        ok: false,
+        ms: Date.now() - started,
+        attempt,
+        ...(unknownOutcome ? { outcome_unknown: true } : {}),
+        error: e.message,
+      });
+      if (unknownOutcome) {
+        return fail(
+          `调用 ${name}.${args.tool} 结果未知（${e.message}），禁止自动重试（OUTCOME_UNKNOWN）`,
+          buildOutcomeUnknownPayload({ server: name, tool: args.tool, attempt, error: e.message })
+        );
+      }
       if (attempt < retries) {
         const backoff = 1000 * Math.pow(2, attempt);
         log(`${name}.${args.tool} 第 ${attempt + 1} 次失败：${e.message}，${backoff}ms 后重试`);
@@ -601,6 +777,13 @@ async function handleDownload(args) {
     if (typeof args.allow_cpu_stop === 'boolean') a.allow_cpu_stop = args.allow_cpu_stop;
     if (typeof args.start_cpu_after_download === 'boolean') a.start_cpu_after_download = args.start_cpu_after_download;
     if (args.plc) a.plc_name = args.plc;
+    const dlTool = up.toolMap && typeof up.toolMap.get === 'function' ? up.toolMap.get('download_to_plc') : null;
+    const dlProps = (dlTool && dlTool.inputSchema && dlTool.inputSchema.properties) || {};
+    for (const pwdKey of ['plc_master_secret_password', 'module_read_password', 'module_write_password']) {
+      if (typeof args[pwdKey] === 'string' && args[pwdKey].length > 0 && Object.prototype.hasOwnProperty.call(dlProps, pwdKey)) {
+        a[pwdKey] = args[pwdKey];
+      }
+    }
     const res = await up.callTool('download_to_plc', a, 1800000);
     if (isToolFailure(res)) {
       return fail(
@@ -620,6 +803,13 @@ async function handleDownload(args) {
   };
   if (typeof args.allow_cpu_stop === 'boolean') b.stopBeforeDownload = args.allow_cpu_stop;
   if (typeof args.start_cpu_after_download === 'boolean') b.startAfterDownload = args.start_cpu_after_download;
+  const bPwd =
+    (typeof args.password === 'string' && args.password.length > 0 && args.password) ||
+    (typeof args.plc_master_secret_password === 'string' &&
+      args.plc_master_secret_password.length > 0 &&
+      args.plc_master_secret_password) ||
+    null;
+  if (bPwd) b.password = bPwd;
   const readiness = await callAnyTool(up, 'CheckDownloadReadiness', { softwarePath: b.softwarePath }, 300000);
   if (isToolFailure(readiness)) {
     return fail('下载前置检查未通过，已中止，不会调用 DownloadToPlc。', {
@@ -719,9 +909,20 @@ const { handleReadBlock, handleWriteBlock } = createBlockHandlers({
   INBOX_DIR,
   OUTBOX_DIR,
   RUNTIME_DIR,
+  getExportDir: () => PRESETS.export_dir || null,
   readPendingRecovery,
   writePendingRecovery,
   clearPendingRecovery,
+});
+
+const handleDiag = createDiagHandler({
+  getActive: () => active,
+  ensureUpstream,
+  callAnyTool,
+  precheckLock,
+  readPendingRecovery,
+  LOG_PATH,
+  audit,
 });
 
 /* ------------------------------------------------------------------ */
@@ -748,6 +949,7 @@ const handlers = {
   d_read_block: handleReadBlock,
   d_write_block: handleWriteBlock,
   d_doctor: handleDoctor,
+  d_diag: handleDiag,
 };
 
 function enqueueToolCall(task) {
@@ -767,20 +969,35 @@ async function handleMessage(msg) {
         id,
         result: {
           protocolVersion: PROTOCOL,
-          capabilities: { tools: { listChanged: false } },
+          capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
           serverInfo: { name: 'tia-gateway-d', version: VERSION },
           instructions:
-            '这是 TIA Portal 统一网关 D，背后是 A(v1.4.1) / B(v2.7.8) / C(Czarnak) 三套 MCP。' +
+            '这是 TIA Portal 统一网关 D，背后是 A(v1.4.1) / B(v2.7.11) / C(Czarnak) 三套 MCP。' +
             '规则：先 d_status 看状态，再 d_connect 按版本自动路由（传工程路径会按 .ap20/.ap21 后缀推断版本）；' +
             '全量能力用 d_list_tools + d_call 透传，B 上不在 lite 档的工具会自动走 CallTool 转发。' +
             '同一时刻只允许一个网关进程连 TIA，锁被占用时会明确报错。' +
+            '任何工具返回 needs_user_action=true 时，必须立即停止重试，把 user_action.steps 原样告知用户并等待确认，绝不猜密码或自动点击安全弹窗。' +
             '收尾固定用 d_finish（离线→编译 0 错→保存），编译判据是结构化的。' +
-            '下载、删除、写在线值必须由用户明确给出参数，网关不会猜网卡/IP。',
+            '下载、删除、写在线值必须由用户明确给出参数，网关不会猜网卡/IP。' +
+            (READ_ONLY ? ' 【只读模式已激活】当前禁止任何写块、编译、保存、离线、下载与变更类透传操作。' : ''),
         },
       });
       return;
     }
     if (method === 'notifications/initialized' || isNotification) return;
+    if (method === 'prompts/list') {
+      send({ jsonrpc: '2.0', id, result: { prompts: listPrompts() } });
+      return;
+    }
+    if (method === 'prompts/get') {
+      const pRes = getPrompt(params && params.name, params && params.arguments);
+      if (!pRes.ok) {
+        send({ jsonrpc: '2.0', id, error: { code: pRes.code || -32602, message: pRes.message } });
+      } else {
+        send({ jsonrpc: '2.0', id, result: pRes.result });
+      }
+      return;
+    }
     if (method === 'tools/list') {
       send({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
       return;
@@ -796,8 +1013,28 @@ async function handleMessage(msg) {
         });
         return;
       }
+      const roGate = checkReadOnlyGate(name, params.arguments || {}, { readOnly: READ_ONLY });
+      if (!roGate.allowed) {
+        audit({ event: 'tool', tool: name, ok: false, blocked: 'read_only' });
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: fail(roGate.reason, { read_only_blocked: true, tool: name }),
+        });
+        return;
+      }
+      const presetCheck = applyBindingPresets(name, params.arguments || {}, PRESETS);
+      if (!presetCheck.ok) {
+        audit({ event: 'tool', tool: name, ok: false, blocked: 'preset_violation', field: presetCheck.field });
+        send({
+          jsonrpc: '2.0',
+          id,
+          result: fail(presetCheck.error, presetCheck),
+        });
+        return;
+      }
       // 同一进程内的 tools/call 严格串行，避免宿主并发 pipelining 造成状态或 TIA COM 冲突
-      const result = await enqueueToolCall(() => fn(params.arguments || {}));
+      const result = await enqueueToolCall(() => fn(presetCheck.args));
       send({ jsonrpc: '2.0', id, result });
       return;
     }
@@ -811,7 +1048,7 @@ async function handleMessage(msg) {
     send({
       jsonrpc: '2.0',
       id,
-      result: { content: [{ type: 'text', text: `网关错误：${e.message}` }], isError: true },
+      result: fail(`网关错误：${e.message}`),
     });
   }
 }
@@ -892,6 +1129,7 @@ if (require.main === module) {
     parseLoose,
     collectBlockFiles,
     TOOLS,
+    buildTools,
     compileHasErrors,
     slug,
     versionFromPath,
@@ -908,12 +1146,38 @@ if (require.main === module) {
     decideBackupPolicy,
     checkSclCompileDiagnostics,
     isEngineeringNotSupportedError,
+    renderLadBlock,
+    validateLadSpec,
+    validateS7dclSource,
     probeLocalTia,
     resolveAutoVersion,
     routeCandidates,
     isBInfraFallbackError,
+    isTransientConnectBusyError,
+    checkIntegrityAndAssemblies,
     setProbeLocalTiaMock,
     resetProbeLocalTiaCache,
     probePort8000,
+    createDiagHandler,
+    queryPlcWebDiagnostics,
+    readAuditTail,
+    explainMessage,
+    explainAny,
+    formatUserMessage,
+    attachUserAction,
+    enrichFailureResult,
+    isReadOnlyMode,
+    isMutatingUpstreamTool,
+    checkReadOnlyGate,
+    normalizePresets,
+    applyBindingPresets,
+    isOutcomeUnknownError,
+    validateSafeOutputPath,
+    checkCallOutputPaths,
+    verifyExportedFiles,
+    listPrompts,
+    getPrompt,
+    resolveMaxItemChars,
+    computeFilesHash,
   };
 }

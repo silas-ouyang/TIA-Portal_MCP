@@ -28,7 +28,17 @@ const {
   collectBlockFiles,
   normalizeBlockTarget,
   isTolerableFailure,
+  sha256Text,
+  computeFilesHash,
 } = require('./utils');
+const { attachUserAction } = require('./user_actions');
+const { renderLadBlock, validateLadSpec, validateS7dclSource } = require('./lad_builder');
+const {
+  verifyExportedFiles,
+  isOutcomeUnknownError,
+  buildOutcomeUnknownPayload,
+  validateSafeOutputPath,
+} = require('./safety');
 
 const EXT_BY_FORMAT = { scl: '.scl', s7dcl: '.s7dcl', xml: '.xml', 'lad-spec': '.json' };
 const SOFTWARE_UNITS_RE = /^software\s+units(?:[\\/]|$)/i;
@@ -42,8 +52,9 @@ function isAbsoluteSourcePath(p) {
 }
 
 function failJson(message, payload) {
+  const enriched = attachUserAction({ ok: false, error: message, ...(payload || {}) }, message, payload);
   return {
-    content: [{ type: 'text', text: JSON.stringify({ ok: false, error: message, ...(payload || {}) }, null, 1) }],
+    content: [{ type: 'text', text: JSON.stringify(enriched, null, 1) }],
     isError: true,
   };
 }
@@ -523,6 +534,7 @@ function createBlockHandlers(ctx) {
   async function runPlan(plan, opts = {}) {
     const steps = [];
     const customCaller = opts && typeof opts.call === 'function' ? opts.call : null;
+    let outcomeUnknownMeta = null;
     for (const step of plan) {
       ensureLockOwnership();
       const up = upstreams.get(step.server);
@@ -558,24 +570,129 @@ function createBlockHandlers(ctx) {
         if (bad && !ignored) break;
       } catch (e) {
         const ignored = !!step.optional;
+        const unknownOutcome = !ignored && isOutcomeUnknownError(e);
+        if (unknownOutcome) {
+          outcomeUnknownMeta = buildOutcomeUnknownPayload({
+            server: step.server,
+            tool: step.tool,
+            error: e.message,
+          });
+        }
         steps.push({
           server: step.server,
           tool: step.tool,
           ok: false,
           optional: !!step.optional,
           ignored,
+          ...(unknownOutcome ? { outcome_unknown: true, retry_prohibited: true } : {}),
           error: e.message,
         });
-        audit({ event: 'write', server: step.server, tool: step.tool, ok: false, ignored, error: e.message });
+        audit({
+          event: 'write',
+          server: step.server,
+          tool: step.tool,
+          ok: false,
+          ignored,
+          ...(unknownOutcome ? { outcome_unknown: true } : {}),
+          error: e.message,
+        });
         if (!ignored) break;
       }
     }
     const effective = steps.filter((s) => !s.ignored);
     const done = steps.length === plan.length && effective.every((s) => s.ok);
     if (!done) {
-      return failJson('执行写入计划失败', { executed: false, steps });
+      return failJson('执行写入计划失败', {
+        executed: false,
+        ...(outcomeUnknownMeta || {}),
+        steps,
+      });
     }
     return ok({ executed: true, steps });
+  }
+
+  function parseExpectedHash(raw) {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s) return null;
+    if (s.toLowerCase() === 'absent') return { raw: s, absent: true, tag: null, hex: null };
+    const m = s.match(/^(logic|s7dcl|xml|a):([a-f0-9]{64})$/i);
+    if (m) return { raw: s, absent: false, tag: m[1].toLowerCase(), hex: m[2].toLowerCase() };
+    return { raw: s, absent: false, tag: null, hex: s.toLowerCase() };
+  }
+
+  function hashesMatch(parsedExpected, actualHash) {
+    if (!parsedExpected) return true;
+    if (parsedExpected.absent) return actualHash === 'absent';
+    if (!actualHash || actualHash === 'absent') return false;
+    const actualHex = String(actualHash).includes(':') ? String(actualHash).split(':').slice(1).join(':') : String(actualHash);
+    if (parsedExpected.tag) {
+      return String(actualHash).toLowerCase() === `${parsedExpected.tag}:${parsedExpected.hex}`;
+    }
+    return actualHex.toLowerCase() === parsedExpected.hex;
+  }
+
+  function isNotFoundText(text) {
+    return /\bnot found\b|does not exist|未找到|不存在/i.test(String(text || ''));
+  }
+
+  async function resolveBlockPathB(up, plc, block, parsedGroup, parsedName) {
+    let resolvedBlockPath = parsedGroup ? `${parsedGroup}/${parsedName}` : block;
+    if (!parsedGroup && canCallTool(up, 'GetBlocksWithHierarchy')) {
+      const hierCall = await invokeTool(up, 'GetBlocksWithHierarchy', { softwarePath: plc }, 300000);
+      if (hierCall.ok) {
+        const hier = findBlockInHierarchy(hierCall.text, parsedName);
+        if (hier.valid) {
+          if (hier.ambiguous) {
+            return {
+              ok: false,
+              error: `块 "${parsedName}" 在多个分组中存在重名，请传入完整组路径`,
+              candidates: hier.matches.map((m) => m.originPath),
+            };
+          }
+          if (hier.match) resolvedBlockPath = hier.match.originPath;
+        }
+      }
+    }
+    return { ok: true, resolvedBlockPath };
+  }
+
+  async function probeLiveBlockHash({ up, active, plc, block, parsedGroup, parsedName, basisTag }) {
+    if (active === 'b') {
+      const resolved = await resolveBlockPathB(up, plc, block, parsedGroup, parsedName);
+      if (!resolved.ok) return { ok: false, reason: 'ambiguous', error: resolved.error, candidates: resolved.candidates };
+      const bp = resolved.resolvedBlockPath;
+      const tag = basisTag === 'logic' || basisTag === 's7dcl' || basisTag === 'xml' ? basisTag : 'xml';
+      if (tag === 'logic') {
+        const lr = await invokeTool(up, 'DescribeBlockLogic', { softwarePath: plc, blockPath: bp }, 300000);
+        if (!lr.ok) {
+          if (isNotFoundText(lr.text)) return { ok: true, hash: 'absent', tag };
+          return { ok: false, reason: 'probe_failed', error: lr.text.slice(0, 1200) };
+        }
+        return { ok: true, hash: `logic:${sha256Text(lr.text)}`, tag };
+      }
+      const dir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_hash_${slug(bp)}`));
+      const tool = tag === 's7dcl' ? 'ExportAsDocuments' : 'ExportBlock';
+      const expRes = await invokeTool(up, tool, { softwarePath: plc, blockPath: bp, exportPath: dir, preservePath: false }, 300000);
+      const files = collectBlockFiles(dir);
+      if (!expRes.ok && files.length === 0) {
+        if (isNotFoundText(expRes.text)) return { ok: true, hash: 'absent', tag };
+        return { ok: false, reason: /is inconsistent/i.test(expRes.text) ? 'inconsistent' : 'probe_failed', error: expRes.text.slice(0, 1200) };
+      }
+      const h = computeFilesHash(files, tag);
+      return h ? { ok: true, hash: h, tag } : { ok: true, hash: 'absent', tag };
+    }
+    if (active === 'a') {
+      const dir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_hash_${slug(block)}`));
+      const expRes = await invokeTool(up, 'export_program_blocks', { target_directory: dir, block_names: [block], ...(plc ? { plc_name: plc } : {}) }, 300000);
+      const files = collectBlockFiles(dir);
+      if (!expRes.ok && files.length === 0) {
+        if (isNotFoundText(expRes.text)) return { ok: true, hash: 'absent', tag: 'a' };
+        return { ok: false, reason: 'probe_failed', error: expRes.text.slice(0, 1200) };
+      }
+      const h = computeFilesHash(files, 'a');
+      return h ? { ok: true, hash: h, tag: 'a' } : { ok: true, hash: 'absent', tag: 'a' };
+    }
+    return { ok: false, reason: 'unsupported_upstream', error: `当前上游 ${active} 请改用 d_call 调用原生哈希检查` };
   }
 
   /* ---------------------------------------------------------------- */
@@ -592,6 +709,30 @@ function createBlockHandlers(ctx) {
     if (!block || !parsedName) return fail('缺少 block 参数（块名，如 Main 或 Group/Sub/Name）');
     const plc = args.plc || 'PLC';
 
+    let exportBase = OUTBOX_DIR;
+    const customExportBase = typeof ctx.getExportDir === 'function' ? ctx.getExportDir() : null;
+    if (customExportBase) {
+      const safeExp = validateSafeOutputPath(customExportBase);
+      if (!safeExp.ok) {
+        return fail(`预设导出目录不安全：${safeExp.reason}`, safeExp);
+      }
+      exportBase = safeExp.resolved;
+    }
+
+    const collectOmittedMeta = (files) => {
+      const omitted = (files || []).filter((f) => f && f.omitted === true);
+      if (omitted.length === 0) return {};
+      return {
+        omitted_files: omitted.map((f) => ({
+          name: f.name,
+          path: f.path,
+          chars: f.chars,
+          bytes: f.bytes,
+          maxItemChars: f.maxItemChars,
+        })),
+      };
+    };
+
     if (active === 'b') {
       const fmt = args.format ? String(args.format).toLowerCase() : '';
       if (!fmt) {
@@ -602,34 +743,29 @@ function createBlockHandlers(ctx) {
             blockPath: block,
           });
         }
-        return logicRes.res;
+        const contentHash = `logic:${sha256Text(logicRes.text)}`;
+        const parsedLogic = parseLoose(logicRes.text);
+        if (parsedLogic && typeof parsedLogic === 'object' && !Array.isArray(parsedLogic)) {
+          return ok({ ...parsedLogic, content_hash: contentHash });
+        }
+        return ok({ server: 'b', format: 'logic', blockPath: block, content_hash: contentHash, logic: logicRes.text });
       }
       if (fmt !== 's7dcl' && fmt !== 'xml') {
         return fail(`B 上 d_read_block 仅支持默认逻辑骨架或 format=s7dcl / xml（收到：${args.format}）`);
       }
 
       // ExportAsDocuments / ExportBlock 在不带组路径时只查根目录，不递归子组；若未传 group 则先用工程树解析唯一位置
-      let resolvedBlockPath = parsedGroup ? `${parsedGroup}/${parsedName}` : block;
-      if (!parsedGroup && canCallTool(up, 'GetBlocksWithHierarchy')) {
-        const hierCall = await invokeTool(up, 'GetBlocksWithHierarchy', { softwarePath: plc }, 300000);
-        if (hierCall.ok) {
-          const hier = findBlockInHierarchy(hierCall.text, parsedName);
-          if (hier.valid) {
-            if (hier.ambiguous) {
-              return fail(`块 "${parsedName}" 在多个分组中存在重名，请传入完整组路径`, {
-                server: 'b',
-                block: parsedName,
-                candidates: hier.matches.map((m) => m.originPath),
-              });
-            }
-            if (hier.match) {
-              resolvedBlockPath = hier.match.originPath;
-            }
-          }
-        }
+      const resolved = await resolveBlockPathB(up, plc, block, parsedGroup, parsedName);
+      if (!resolved.ok) {
+        return fail(resolved.error, {
+          server: 'b',
+          block: parsedName,
+          candidates: resolved.candidates,
+        });
       }
+      const resolvedBlockPath = resolved.resolvedBlockPath;
 
-      const dir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_${slug(resolvedBlockPath)}`));
+      const dir = ensureDir(path.join(exportBase, `${stamp()}_${slug(resolvedBlockPath)}`));
       const tool = fmt === 's7dcl' ? 'ExportAsDocuments' : 'ExportBlock';
       const expRes = await invokeTool(
         up,
@@ -672,6 +808,17 @@ function createBlockHandlers(ctx) {
               upstream: xmlRes.text.slice(0, 1500),
             });
           }
+          const xmlDiskVerification = verifyExportedFiles(xmlFiles);
+          if (xmlFiles.length > 0 && !xmlDiskVerification.diskVerified) {
+            return fail('导出落盘校验未通过（存在空文件或损坏 XML/s7res）', {
+              server: 'b',
+              requested_format: 's7dcl',
+              blockPath: resolvedBlockPath,
+              exportedTo: dir,
+              diskVerification: xmlDiskVerification,
+              upstreamResult: xmlRes.text.slice(0, 2000),
+            });
+          }
           return ok({
             server: 'b',
             format: 'xml',
@@ -680,6 +827,9 @@ function createBlockHandlers(ctx) {
             fallback_used: true,
             fallback_reason: errText.slice(0, 600),
             blockPath: resolvedBlockPath,
+            content_hash: computeFilesHash(xmlFiles, 'xml'),
+            diskVerification: xmlDiskVerification,
+            ...collectOmittedMeta(xmlFiles),
             exportedTo: dir,
             upstreamResult: xmlRes.text.slice(0, 2000),
             files: xmlFiles,
@@ -703,10 +853,25 @@ function createBlockHandlers(ctx) {
         });
       }
 
+      const diskVerification = verifyExportedFiles(files);
+      if (files.length > 0 && !diskVerification.diskVerified) {
+        return fail('导出落盘校验未通过（存在空文件或损坏 XML/s7res）', {
+          server: 'b',
+          format: fmt,
+          blockPath: resolvedBlockPath,
+          exportedTo: dir,
+          diskVerification,
+          upstreamResult: expRes.text.slice(0, 2000),
+        });
+      }
+
       return ok({
         server: 'b',
         format: fmt,
         blockPath: resolvedBlockPath,
+        content_hash: computeFilesHash(files, fmt),
+        diskVerification,
+        ...collectOmittedMeta(files),
         exportedTo: dir,
         upstreamResult: expRes.text.slice(0, 2000),
         files,
@@ -715,7 +880,7 @@ function createBlockHandlers(ctx) {
     }
 
     if (active === 'a') {
-      const dir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_${slug(block)}`));
+      const dir = ensureDir(path.join(exportBase, `${stamp()}_${slug(block)}`));
       const params = { target_directory: dir, block_names: [block] };
       if (args.format) params.export_format = args.format; // A 的默认是 simaticml，不要硬塞 xml
       if (args.plc) params.plc_name = args.plc;
@@ -725,8 +890,20 @@ function createBlockHandlers(ctx) {
       if (!expRes.ok && files.length === 0) {
         return fail('导出块失败（上游报错且目录里没有任何文件）', { upstream: expRes.text.slice(0, 2000) });
       }
+      const diskVerification = verifyExportedFiles(files);
+      if (files.length > 0 && !diskVerification.diskVerified) {
+        return fail('导出落盘校验未通过（存在空文件或损坏 XML/s7res）', {
+          server: 'a',
+          exportedTo: dir,
+          diskVerification,
+          upstreamResult: expRes.text.slice(0, 2000),
+        });
+      }
       return ok({
         server: 'a',
+        content_hash: computeFilesHash(files, 'a'),
+        diskVerification,
+        ...collectOmittedMeta(files),
         exportedTo: dir,
         upstreamResult: expRes.text.slice(0, 2000),
         files,
@@ -1545,32 +1722,150 @@ function createBlockHandlers(ctx) {
     }
     if (!content) return fail('缺少 content 或 source_path');
     const overwrite = args.overwrite !== false;
+    const writtenSourceHash = sha256Text(typeof content === 'string' ? content : JSON.stringify(content));
+    const parsedExpectedHash = parseExpectedHash(args.expected_hash);
+    if (parsedExpectedHash) {
+      const defaultTag = active === 'a' ? 'a' : format === 's7dcl' || format === 'lad-spec' ? 's7dcl' : 'xml';
+      const basisTag = parsedExpectedHash.tag || defaultTag;
+      const probe = await probeLiveBlockHash({
+        up,
+        active,
+        plc: args.plc || (active === 'b' ? 'PLC' : undefined),
+        block: rawBlockInput,
+        parsedGroup: group,
+        parsedName: block,
+        basisTag,
+      });
+      if (!probe.ok) {
+        return failJson(`并发哈希校验失败（无法读取目标块当前状态）：${probe.error}`, {
+          executed: false,
+          reason: probe.reason || 'hash_probe_failed',
+          phase: 'hash_check',
+          block,
+          expected_hash: parsedExpectedHash.raw,
+        });
+      }
+      if (!hashesMatch(parsedExpectedHash, probe.hash)) {
+        return failJson(
+          `并发校验失败：目标块 "${block}" 状态已变化（expected_hash="${parsedExpectedHash.raw}", actual_hash="${probe.hash}"），已拦截写入`,
+          {
+            executed: false,
+            reason: 'state_changed',
+            phase: 'hash_check',
+            block,
+            expected_hash: parsedExpectedHash.raw,
+            actual_hash: probe.hash,
+          }
+        );
+      }
+    }
 
-    /* ---- lad-spec：只有 A 支持 ---- */
+    async function computePostWriteHash(okResult) {
+      if (!parsedExpectedHash || !okResult || okResult.isError) return okResult;
+      const body = parseLoose(textOf(okResult));
+      if (!body || typeof body !== 'object') return okResult;
+      const basisTag =
+        parsedExpectedHash.tag || (active === 'a' ? 'a' : format === 's7dcl' || format === 'lad-spec' ? 's7dcl' : 'xml');
+      let postHash = null;
+      try {
+        const postProbe = await probeLiveBlockHash({
+          up,
+          active,
+          plc: args.plc || (active === 'b' ? 'PLC' : undefined),
+          block: rawBlockInput,
+          parsedGroup: group,
+          parsedName: block,
+          basisTag,
+        });
+        if (postProbe.ok && postProbe.hash !== 'absent') postHash = postProbe.hash;
+      } catch {}
+      return ok({ ...body, written_source_hash: writtenSourceHash, ...(postHash ? { written_hash: postHash } : {}) });
+    }
+
+    /* ---- lad-spec：A 走 write_lad_block，B 经 lad_builder 转 .s7dcl 走 ImportFromDocuments ---- */
     if (format === 'lad-spec') {
-      if (active !== 'a') return fail('lad-spec 只有 A 支持（write_lad_block）。B/C 请改用 s7dcl。');
       let spec;
       try {
         spec = typeof content === 'string' ? JSON.parse(content) : content;
       } catch (e) {
         return fail(`lad-spec 不是合法 JSON：${e.message}`);
       }
-      const plan = [
-        {
-          server: 'a',
-          tool: 'write_lad_block',
-          arguments: {
-            spec,
-            ...(args.plc ? { plc_name: args.plc } : {}),
-            ...(group ? { target_folder_path: group } : {}),
-            allow_overwrite: overwrite,
-            confirm_write: true,
-            compile_after: false,
+      if (!spec || typeof spec !== 'object' || Array.isArray(spec)) {
+        return fail('lad-spec 必须是 JSON 对象。');
+      }
+      if (!spec.name) {
+        spec = { ...spec, name: block };
+      }
+
+      let renderedLad;
+      try {
+        renderedLad = validateLadSpec(spec);
+      } catch (e) {
+        return failJson(`lad-spec 静态校验未通过：${e.message}`, {
+          executed: false,
+          phase: 'preflight',
+          format: 'lad-spec',
+          error: e.message,
+        });
+      }
+
+      if (active === 'a') {
+        const plan = [
+          {
+            server: 'a',
+            tool: 'write_lad_block',
+            arguments: {
+              spec,
+              ...(args.plc ? { plc_name: args.plc } : {}),
+              ...(group ? { target_folder_path: group } : {}),
+              allow_overwrite: overwrite,
+              confirm_write: true,
+              compile_after: false,
+            },
           },
-        },
-      ];
-      if (args.confirm !== true) return ok({ prepared: null, plan, note: '写入计划，确认后带 confirm:true 重放' });
-      return runPlan(plan);
+        ];
+        if (args.confirm !== true) {
+          return ok({ prepared: null, written_source_hash: writtenSourceHash, plan, note: '写入计划，确认后带 confirm:true 重放' });
+        }
+        const res = await runPlan(plan);
+        return computePostWriteHash(res);
+      }
+
+      if (active === 'b') {
+        const safeBlock = slug(block);
+        const dir = ensureDir(path.join(INBOX_DIR, `${stamp()}_${safeBlock}`));
+        const s7dclPath = path.join(dir, `${safeBlock}.s7dcl`);
+        const s7resPath = path.join(dir, `${safeBlock}.s7res`);
+        const written = writeBlockFile(s7dclPath, renderedLad.s7dcl, 's7dcl');
+        const resFile = writeBlockFile(s7resPath, args.res_content || renderedLad.resContent, 's7dcl');
+        const plan = [
+          {
+            server: 'b',
+            tool: 'ImportFromDocuments',
+            arguments: {
+              softwarePath: args.plc || 'PLC',
+              groupPath: group,
+              importPath: dir,
+              fileNameWithoutExtension: safeBlock,
+              importOption: overwrite ? 'Override' : 'None',
+            },
+          },
+        ];
+        if (args.confirm !== true) {
+          return ok({
+            prepared: written,
+            resFile,
+            renderedS7dcl: renderedLad.s7dcl,
+            written_source_hash: writtenSourceHash,
+            plan,
+            note: '这是 lad-spec 编译为 .s7dcl 的写入计划，已通过静态防崩校验并生成配对 .s7res。确认后带 confirm:true 重放。',
+          });
+        }
+        const res = await runPlan(plan);
+        return computePostWriteHash(res);
+      }
+
+      return fail('C 仅支持 XML 格式（plc_write），不支持 lad-spec，请用 d_call 或切到 a / b。');
     }
 
     /* ---- B + .scl 前置静态校验与 Phase 0 预检 ---- */
@@ -1760,6 +2055,7 @@ function createBlockHandlers(ctx) {
 
         return ok({
           prepared: written,
+          written_source_hash: writtenSourceHash,
           preflight,
           backup: { status: backupPolicy.status, reason: backupPolicy.reason },
           warnings,
@@ -1772,7 +2068,7 @@ function createBlockHandlers(ctx) {
 
       const onCompileError =
         args.on_compile_error === 'keep' || args.onCompileError === 'keep' ? 'keep' : 'rollback';
-      return executeSclWriteTransaction({
+      const sclRes = await executeSclWriteTransaction({
         up,
         softwarePath,
         block,
@@ -1784,6 +2080,19 @@ function createBlockHandlers(ctx) {
         onCompileError,
         warnings,
       });
+      return computePostWriteHash(sclRes);
+    }
+
+    if (format === 's7dcl') {
+      const s7Check = validateS7dclSource(content);
+      if (!s7Check.ok) {
+        return failJson(`s7dcl 静态校验未通过（已提前拦截防 TIA 导入失败或崩溃）：${s7Check.errors.join('；')}`, {
+          executed: false,
+          phase: 'preflight',
+          format: 's7dcl',
+          validationErrors: s7Check.errors,
+        });
+      }
     }
 
     const safeBlock = slug(block);
@@ -1881,6 +2190,7 @@ function createBlockHandlers(ctx) {
     if (args.confirm !== true) {
       return ok({
         prepared: written,
+        written_source_hash: writtenSourceHash,
         resFile,
         ...(resAutoLoadedFrom ? { resAutoLoadedFrom } : {}),
         plan,
@@ -1895,7 +2205,8 @@ function createBlockHandlers(ctx) {
       });
     }
 
-    return runPlan(plan);
+    const planRes = await runPlan(plan);
+    return computePostWriteHash(planRes);
   }
 
   return {
@@ -1912,4 +2223,7 @@ module.exports = {
   decideBackupPolicy,
   checkSclCompileDiagnostics,
   isEngineeringNotSupportedError,
+  renderLadBlock,
+  validateLadSpec,
+  validateS7dclSource,
 };

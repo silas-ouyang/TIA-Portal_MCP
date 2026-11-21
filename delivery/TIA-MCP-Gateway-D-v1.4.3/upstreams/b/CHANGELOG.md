@@ -1,5 +1,94 @@
 ﻿# Change Log
 
+## [2.7.11] - 2026-11-07 - 服务端只读模式、软件单元的变量表与按单元导出、认出交叉引用诊断节点
+
+工具数不变（238）。`GetPlcTags`、`ExportBlocks`、`ExportBlocksAsDocuments` 各多一个可选参数 `softwareUnit`；
+新增启动参数 `--read-only`。
+
+### 新增
+
+- **服务端只读模式（#67 第一阶段，感谢 @BoykaHe）**：启动时加 `--read-only`（或 `TIA_MCP_READ_ONLY=1`），
+  读取、导出、连接 / 打开 / 关闭工程照常；改工程、编译、保存、下载、写在线值、反射调用和不认识的工具一律拒绝，
+  被拒的调用什么都不执行。直接调用、`CallTool`、HTTP 走同一张表；`closeForeignProject=true` 和默认会改
+  Windows 用户组的 `Doctor` 也被拒（`Doctor(fix=false)` 放行）；打开旧版本工程不做升级；导出碰到 PLC 在线时不自动断开在线，
+  改为报错。导出会写入（并覆盖）调用方指定的路径。这个开关只管 MCP 服务端，和 `tia` 命令行动词一起用会报错退出。
+  `lite` / `full` 档位只管列出哪些工具，不是写保护。
+- **软件单元里的变量表和用户常量（#68，感谢 @BoykaHe）**：`GetPlcTagTables` 列出单元变量表
+  （`Software units/<单元>/<表>`），`ExportPlcTagTable` 按这个路径导出；`GetPlcTags` 默认读 PLC 根目录加全部单元，
+  `softwareUnit` 只读一个单元。常量的 `value` 是原始定义文本，不求值；注释带全部项目语言。单元读不出来时
+  `complete=false` 并给出警告；指定了不存在的单元直接报错并列出现有单元。
+- **按软件单元批量导出（#66，感谢 @BoykaHe）**：`ExportBlocks` / `ExportBlocksAsDocuments` 加 `softwareUnit`，
+  只导这个单元的块，不混入根目录和其他单元；`preservePath` 时放在 `Software units/<单元>/` 下。
+  不指定单元时 `meta.scope=plcRoot`，`excludedSoftwareUnits` 和消息里写明哪些单元没包含。
+
+### 修复
+
+- **交叉引用碰到博途的诊断节点时报成「完整、0 条」（#60 补充，感谢 @BoykaHe 提供复现）**：博途有时在源对象的位置
+  放一句「请重新创建交叉引用信息」的提示，节点不抛错、Path 为空、References / Children 都是空的。现在名字是这类提示
+  （中 / 英 / 德）且 Path 为空时，不再读它的分支，结果标为不完整并点名所在分支。两个条件缺一不判。
+- **`ExportBlocks` 的逐块失败只进日志**：某个块导出失败（文件被占用、许可证、Openness 拒绝）时，结果仍报成功、
+  调用方看不到。现在 `meta.failures` 逐条列出、`meta.failedBlocks` 计数，有失败时 `success=false`。
+
+## [2.7.10] - 2026-11-07 - 交叉引用读进数据块成员、列块和类型覆盖软件单元、读 UDT 字段
+
+工具数不变（238）。`GetTypeInfo` 多一个可选参数 `includeMembers`。
+
+### 修复
+
+- **交叉引用读进子分支（#60 后半，感谢 @BoykaHe）**：`GetCrossReferences` 现在递归读取 `SourceObject.Children`。
+  V21 上全局 DB 和背景 DB 的引用都挂在成员子分支里，以前顶层读不到就是 0：真机上 `DB_HMI` 从 0 处变成 29 处，
+  一个背景 DB 从 2 处变成 84 处。每条结果新增 `SourceHierarchy`（如 `DB_HMI."DB_HMI".CmdStart`）。
+  某个分支读失败只停这个分支、兄弟分支照读，返回 `UnreadBranches` 列出没读到的分支；设深度和条数上限；
+  只读 Name / Path / References / Children / Locations，不碰 `UnderlyingObject`，不重试；博途进程退出直接报错。
+  删除预览里的引用也带层级路径。
+- **`GetBlocksWithHierarchy` 漏掉软件单元里的块（#61，感谢 @BoykaHe）**：现在在顶层加一个 `Software units` 组、
+  每个单元一个子组，块路径为 `Software units/<单元>/<组>/<块>`，`ExportBlock` / `GetBlockInfo` 等直接认；
+  从根节点 `Program blocks/` 拼出来的路径也能解析。`meta.scope` 标明覆盖范围，单元读不出来时
+  `complete=false`、`excludedScopes` 列出被排除的范围。
+- **绝对地址 HMI 变量的 PLC 同步自检空转**：`ValidateClassicHmiMinimalPackagePlcSync` 原来只核对符号寻址的
+  `ControllerTag`，全是绝对地址的包一个绑定都没核也报通过。现在 I/Q/M 地址按 PLC 清单里的地址逐个核对
+  （`%E`/`%A` 与 `%I`/`%Q` 视为同一地址），PLC 里没有变量的地址、清单不带地址、清单被截断、DB 地址无法离线核对，
+  都会给出警告和计数（绝对寻址本身不要求 PLC 变量，所以不阻断）。`GetPlcTags` 的结果可以原样传入。
+
+### 新增
+
+- **软件单元里的 PLC 数据类型（#62，感谢 @BoykaHe）**：`GetTypes` 同时列出 PLC 根和各软件单元的类型，每项带
+  `TypePath`（如 `Software units/U1/UDT_A`）和 `Owner`；`GetTypeInfo` / `ExportType` / `ImportType` 等按这个路径
+  定位单元里的类型。单元读不出来时 `meta.complete=false`。
+- **`GetTypeInfo(includeMembers=true)` 读 UDT 字段**：从导出结果里列出字段的层级路径、数据类型、显式初值（含数组元素
+  初值）和注释，同时支持 Member 直接嵌套和 Member → Sections → Section → Member 两种形状；文档里只要有没走到的
+  字段就 `complete=false` 并说明，原文仍以 `ExportType` 为准。类型未编译等原因导不出时，基本信息照常返回，字段部分
+  `complete=false` 并写明原因。
+
+## [2.7.9] - 2026-11-07 - 中文入参不再被 HTTP 解坏、交叉引用残缺不报成功、经典 HMI 变量表支持绝对地址
+
+工具数不变（238）。
+
+### 修复
+
+- **HTTP 传输把中文 / 特殊字符入参解坏（感谢 @FalseLeonLai，来自 PR #59）**：请求头 `Content-Type` 不带 charset 时，
+  .NET Framework 的 `HttpListenerRequest.ContentEncoding` 返回系统默认编码（中文 Windows 上是 GBK），而不是 null，
+  原来的「取不到就用 UTF-8」从不生效。组名里的不换行空格 U+00A0 被解成「聽」，该组下的块全部 `Block not found`，
+  中文路径和注释同样损坏。现在默认按 UTF-8 解码，只有客户端明确写了 charset 才按它解。stdio 方式不受影响。
+- **`GetCrossReferences` 查到一半出错仍报成功（#60，感谢 @BoykaHe）**：Openness 枚举中途抛异常时，原来吞掉异常、
+  把已收集的半截（甚至空表）当完整结果返回，`success=true`。现在返回已收集的部分，同时 `Complete=false`、
+  `Truncation` 写明原因，`success=false`；结果对象没有 `Sources`、某个源的 `References` 取不到、或某个源带有尚未展开的
+  子分支（`Children`），也一样标不完整。枚举中博途进程退出则直接报错，不当作部分结果。
+  `DeletePlcBlock` / `DeletePlcTagTable` / `DeletePlcType` 的预览同步加 `crossReferenceComplete` / `crossReferenceTruncation`，
+  不完整时给出警告，避免「只查到 4 处引用」被当成全部。（子分支 `Children` 里的引用的递归读取另行跟进。）
+- **`BuildClassicHmiTagTableXml` 不支持绝对地址、静默忽略未知参数（#57，来自 #13 @King618219 的实测）**：
+  变量带 `LogicalAddress`（或 `Address`，如 `%M10.0`）时生成 `AddressAccessMode=Absolute` + `LogicalAddress` + `Connection`，
+  结构与 #13 中 V21 导入验证过的一致；连接名可在表级 `ConnectionName` 给出、变量级 `Connection` 覆盖；
+  表级 `Absolute=true` 时每个变量都必须有地址。不认识的键直接报错并列出支持的键（错误码 `InvalidParams`），原来会悄悄生成内部变量。
+  `analysis` 新增 `absoluteBindingCount`。V21 上经典 / 精简面板的变量导入只认绝对地址。
+
+### 新增
+
+- **导出被拒时的结构化错误上下文（#63，感谢 @BoykaHe）**：`ExportBlock` / `ExportType` 在导出前检查不过或导出本身失败时，错误文字末尾附一行
+  `ERROR_CONTEXT: {json}`，含 `code`、`phase`（`precheck` / `export`）、对象身份、`scope`（单对象为 `object`，
+  博途进程已退出或没打开工程为 `session`）、`reason`、`rootCauseKnown`、`retryable`（恒为 false）和博途原话 `nativeMessage`。
+  只凭 "not permitted" 判断不出是权限还是能力限制，所以 `reason=notPermitted` 时 `rootCauseKnown=false`。
+
 ## [2.7.8] - 2026-10-26 - 读软件单元、Unified 离散报警、反射调用的拒绝文字说清楚
 
 工具数 235 → 238；精简档不变（新工具用 FindTools 找、CallTool 调）。
