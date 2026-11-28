@@ -440,9 +440,43 @@ process.stdin.on('data', async (d) => {
         }
         fs.mkdirSync(args.exportPath, { recursive: true });
         const leaf = String(args.blockPath || 'Block').split(/[\\\\/]/).pop();
-        fs.writeFileSync(path.join(args.exportPath, leaf + '.s7dcl'), 'FUNCTION_BLOCK "' + leaf + '"', 'utf8');
-        fs.writeFileSync(path.join(args.exportPath, leaf + '.s7res'), 'Resources: []', 'utf8');
+        const dclBody =
+          (ctl.s7dclByBlock && ctl.s7dclByBlock[leaf]) ||
+          ctl.s7dclOverride ||
+          'FUNCTION_BLOCK "' + leaf + '"';
+        const resBody =
+          (ctl.s7resByBlock && ctl.s7resByBlock[leaf]) ||
+          'Resources: []';
+        fs.writeFileSync(path.join(args.exportPath, leaf + '.s7dcl'), dclBody, 'utf8');
+        fs.writeFileSync(path.join(args.exportPath, leaf + '.s7res'), resBody, 'utf8');
         reply(msg.id, textRes({ ok: true, blockPath: args.blockPath }));
+        continue;
+      }
+      if (name === 'ImportFromDocuments') {
+        rec({ phase: 'end', name });
+        if (ctl.failTools && ctl.failTools.ImportFromDocuments) {
+          reply(msg.id, textRes(ctl.failTools.ImportFromDocuments, true));
+          continue;
+        }
+        try {
+          const baseName = args.fileNameWithoutExtension || 'Block';
+          const importedPath = path.join(args.importPath, baseName + '.s7dcl');
+          if (fs.existsSync(importedPath)) {
+            let txt = fs.readFileSync(importedPath, 'utf8').replace(/^\\uFEFF/, '');
+            if (ctl.readBackNormalizeReplace && ctl.readBackNormalizeReplace.from) {
+              txt = txt.split(ctl.readBackNormalizeReplace.from).join(ctl.readBackNormalizeReplace.to || '');
+            }
+            ctl.s7dclByBlock = ctl.s7dclByBlock || {};
+            ctl.s7dclByBlock[baseName] = txt;
+            const resPath = path.join(args.importPath, baseName + '.s7res');
+            if (fs.existsSync(resPath)) {
+              ctl.s7resByBlock = ctl.s7resByBlock || {};
+              ctl.s7resByBlock[baseName] = fs.readFileSync(resPath, 'utf8').replace(/^\\uFEFF/, '');
+            }
+            if (ctlPath) fs.writeFileSync(ctlPath, JSON.stringify(ctl), 'utf8');
+          }
+        } catch {}
+        reply(msg.id, textRes({ ok: true, imported: args.fileNameWithoutExtension }));
         continue;
       }
       if (name === 'DeletePlcBlock') {
@@ -1763,6 +1797,143 @@ process.stdin.on('data', async (d) => {
         !!f18Body.user_action &&
         f18Body.user_action.code === 'trust_plc_certificate',
       ''
+    );
+
+    // F19: d_write_block(format='s7dcl', edits=[...]) 干跑返回 unified diff，confirm:true 写入并保留配对 .s7res，失败补丁零写入
+    const origS7dcl =
+      'FUNCTION_BLOCK "FB_Target"\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#powerrail\nContact("Start")\nCoil("Run")\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION_BLOCK\n';
+    const origS7res = 'MultiLingualTexts:\n  - id: MLC_1\n    en-US: Start Motor\n';
+    setCtl({
+      hierarchy: defaultHierarchy,
+      blockInfo: { isConsistent: true, typeName: 'FB' },
+      s7dclByBlock: { FB_Target: origS7dcl },
+      s7resByBlock: { FB_Target: origS7res },
+    });
+    const f19Mark = countCalls();
+    const f19Bad = await mFault.call('d_write_block', {
+      block: 'FB_Target',
+      format: 's7dcl',
+      edits: [{ old_text: 'MissingTag', new_text: 'OtherTag' }],
+      confirm: true,
+    });
+    const f19BadImported = readNewCalls(f19Mark).some((e) => e.name === 'ImportFromDocuments');
+    const f19Dry = parse(
+      await mFault.call('d_write_block', {
+        block: 'FB_Target',
+        format: 's7dcl',
+        edits: [{ old_text: 'Contact("Start")', new_text: 'Contact("StartBtn")' }],
+      })
+    );
+    const f19Exec = parse(
+      await mFault.call('d_write_block', {
+        block: 'FB_Target',
+        format: 's7dcl',
+        edits: [{ old_text: 'Contact("Start")', new_text: 'Contact("StartBtn")' }],
+        confirm: true,
+      })
+    );
+    const f19After = parse(await mFault.call('d_read_block', { block: 'FB_Target', format: 's7dcl' }));
+    record(
+      'F19 d_write_block(edits) 局部补丁：失配零写入、干跑返回 diff、confirm 写入并保留 .s7res',
+      !!(f19Bad.result && f19Bad.result.isError) &&
+        !f19BadImported &&
+        !!f19Dry &&
+        !!f19Dry.patch &&
+        f19Dry.patch.diff.includes('-Contact("Start")') &&
+        f19Dry.patch.diff.includes('+Contact("StartBtn")') &&
+        !!f19Exec &&
+        f19Exec.executed === true &&
+        !!f19Exec.patch &&
+        !!f19After &&
+        f19After.files.some((f) => f.name === 'FB_Target.s7dcl' && f.content.includes('Contact("StartBtn")')) &&
+        f19After.files.some((f) => f.name === 'FB_Target.s7res' && f.content.includes('Start Motor')),
+      ''
+    );
+
+    // F20: d_write_block(read_back: true) 写后回读检出 TIA 归一化改写（非致命）
+    const s7InputF20 =
+      'FUNCTION_BLOCK "FB_Target"\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#powerrail\nContact("InA")\nCoil("OutA")\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION_BLOCK\n';
+    setCtl({
+      hierarchy: defaultHierarchy,
+      blockInfo: { isConsistent: true, typeName: 'FB' },
+      readBackNormalizeReplace: { from: 'Contact("InA")', to: 'Contact( "InA" )' },
+    });
+    const f20Res = parse(
+      await mFault.call('d_write_block', {
+        block: 'FB_Target',
+        format: 's7dcl',
+        content: s7InputF20,
+        read_back: true,
+        confirm: true,
+      })
+    );
+    record(
+      'F20 d_write_block(read_back:true) 捕获 TIA 改写并返回 readBack.status=differed（不阻断执行结果）',
+      !!f20Res &&
+        f20Res.executed === true &&
+        !!f20Res.readBack &&
+        f20Res.readBack.status === 'differed' &&
+        f20Res.readBack.exactMatch === false &&
+        f20Res.readBack.diff.includes('+Contact( "InA" )'),
+      f20Res && f20Res.readBack && `status=${f20Res.readBack.status}`
+    );
+
+    // F21: Know-How 保护与库类型实例守卫 + d_diag(mode='audit') 哈希链完整性校验
+    setCtl({
+      hierarchy: {
+        root: {
+          blocks: [
+            { name: 'FB_KH', isConsistent: true, isKnowHowProtected: true },
+            { name: 'FB_Lib', isConsistent: true, attributes: { LibraryConformance: 'InWork' } },
+          ],
+          groups: [],
+        },
+      },
+      blockInfoByPath: {
+        FB_KH: { isConsistent: true, isKnowHowProtected: true, typeName: 'FB' },
+        FB_Lib: { isConsistent: true, typeName: 'FB', attributes: { LibraryConformance: 'InWork' } },
+      },
+    });
+    const f21KhDry = await mFault.call('d_write_block', {
+      block: 'FB_KH',
+      format: 'scl',
+      content: 'FUNCTION_BLOCK "FB_KH"\nBEGIN\n\t;\nEND_FUNCTION_BLOCK',
+    });
+    const f21LibDry = await mFault.call('d_write_block', {
+      block: 'FB_Lib',
+      format: 's7dcl',
+      content: 'FUNCTION_BLOCK "FB_Lib"\nBEGIN\nEND_FUNCTION_BLOCK',
+    });
+    const f21LibAllow = parse(
+      await mFault.call('d_write_block', {
+        block: 'FB_Lib',
+        format: 's7dcl',
+        content: 'FUNCTION_BLOCK "FB_Lib"\nBEGIN\nEND_FUNCTION_BLOCK',
+        allow_library_instance_overwrite: true,
+        confirm: true,
+      })
+    );
+    const f21Diag = parse(await mFault.call('d_diag', { mode: 'audit', audit_limit: 10 }));
+    const f21KhBody = parse(f21KhDry);
+    const f21LibBody = parse(f21LibDry);
+    record(
+      'F21 Know-How/库实例守卫在干跑与实写拦截（显式标志放行）+ d_diag(audit) 验链有效',
+      !!(f21KhDry.result && f21KhDry.result.isError) &&
+        !!f21KhBody &&
+        f21KhBody.reason === 'know_how_protected' &&
+        !!(f21LibDry.result && f21LibDry.result.isError) &&
+        !!f21LibBody &&
+        f21LibBody.reason === 'library_instance_protected' &&
+        !!f21LibAllow &&
+        f21LibAllow.executed === true &&
+        !!f21Diag &&
+        !!f21Diag.audit &&
+        !!f21Diag.audit.chainIntegrity &&
+        f21Diag.audit.chainIntegrity.valid === true &&
+        f21Diag.audit.chainIntegrity.checkedEntries > 0,
+      f21Diag && f21Diag.audit && f21Diag.audit.chainIntegrity
+        ? `checked=${f21Diag.audit.chainIntegrity.checkedEntries}`
+        : ''
     );
 
     // F10: 事务中失锁 (DeletePlcBlock 阶段丢失 active.lock) -> aborted_lock_lost 并落盘 pending_recovery

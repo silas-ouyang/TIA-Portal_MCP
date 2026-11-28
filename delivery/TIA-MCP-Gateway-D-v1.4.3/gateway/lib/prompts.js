@@ -105,7 +105,7 @@ function getPrompt(name, rawArgs = {}) {
       `2. 调用 \`d_connect\`（${projHint}）。`,
       '3. 调用 `d_tree` 获取完整设备与程序块结构。',
       '4. 如需排查具体块或交叉引用，优先使用 `d_read_block` 或 `d_call(GetBlocksWithHierarchy / GetCrossReferences / GetTypeInfo(includeMembers=true))`。',
-      '5. 最后调用 `d_diag(mode:"audit")` 查看本地异常日志，并汇总发现与风险清单。',
+      '5. 最后调用 `d_diag(mode:"audit")` 查看本地异常日志与 `chainIntegrity` 哈希链校验结果，并汇总发现与风险清单。',
     ].join('\n');
   } else if (name === 'tia_safe_edit_block') {
     const block = String(args.block).trim();
@@ -117,9 +117,9 @@ function getPrompt(name, rawArgs = {}) {
       `2. 调用 \`d_read_block({ block: "${block}", plc: "${plc}"${format === 'xml' || format === 's7dcl' ? `, format: "${format}"` : ', format: "xml"'} })\` 读取现状并记录返回的 \`content_hash\`（新建块则用 \`expected_hash: "absent"\`）。`,
       '3. 调用 `d_call` 查询交叉引用（如 B 的 `GetCrossReferences`）确认改动影响面。',
       '4. 调用 `d_offline` 确保处于离线状态。',
-      '5. 先调用 `d_write_block`（不传 `confirm: true`）做 dry-run 预检与计划审核。',
-      `6. 传 \`confirm: true\` 与 \`expected_hash\` 执行实写；若返回 \`needs_user_action=true\` 或 \`outcome_unknown=true\`，立即停止重试并按提示回读状态或请用户确认。`,
-      `7. 写入成功后调用 \`d_read_block\` 复核内容，最后调用 \`d_finish({ plc: "${plc}" })\` 完成离线→编译 0 错→保存。`,
+      '5. 先调用 `d_write_block`（不传 `confirm: true`）做 dry-run 预检；局部小改优先使用 `edits: [{ old_text, new_text }]` 补丁模式（dry-run 会返回 unified diff）。',
+      `6. 传 \`confirm: true\`、\`expected_hash\` 与 \`read_back: true\` 执行实写（写后自动回读对比归一化改写；若块受 Know-How 保护或为库类型实例将被默认拦截）；若返回 \`needs_user_action=true\` 或 \`outcome_unknown=true\`，立即停止重试并按提示回读状态或请用户确认。`,
+      `7. 检查 \`readBack\` 观察结果（必要时再 \`d_read_block\` 复核），最后调用 \`d_finish({ plc: "${plc}" })\` 完成离线→编译 0 错→保存。`,
     ].join('\n');
   } else if (name === 'tia_block_impact') {
     const target = String(args.target).trim();

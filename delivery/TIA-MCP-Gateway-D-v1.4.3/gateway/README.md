@@ -48,13 +48,13 @@ D 把会话与事务护栏收进代码：切上游自动断开上一个受管会
 | `d_connect` | 按 `version` 或 `project_file_path`（`.apXX`）自动路由并连接；`TargetInvocationException` 瞬时忙自动 3×1.5s 重试；B 在进入 `OpenProject` 前遇基础设施失败自动保锁回落 A（传 `fallback: false` 可禁用）；支持 `plc_name` |
 | `d_tree` | 读工程结构（`get_plc_inventory` / `GetProjectTree` / `browse_project_tree`） |
 | `d_read_block` | 读块逻辑：`block`、`group`、`plc`、`format`、`fallback_to_xml`，返回 `content_hash`（SHA-256 乐观并发锁指纹，格式前缀如 `xml:`/`s7dcl:`/`logic:`/`a:`）与 `diskVerification`（非空及 `.xml`/`.s7res` 格式校验）。单文件超 `maxItemChars`（默认 `120000`，可用 `D_MAX_ITEM_CHARS` 调整）时整项省略（`omitted: true, content: null`, `content_hash: null`）避免静默截断。B 默认走 `DescribeBlockLogic`；传 `format: "s7dcl"` 时自动用 `GetBlocksWithHierarchy` 定位子组并导回，遇 V20 SCL 抛 `EngineeringNotSupportedException` 默认报错引导改用 `xml`（或传 `fallback_to_xml: true` 自动回退 `ExportBlock`） |
-| `d_write_block` | 写块：支持 `block`、`format`（`scl`/`s7dcl`/`xml`/`lad-spec`）、`content`/`source_path`、`res_content`、`plc`、`group`、`overwrite`、`allow_ob_source`、`allow_unbacked_overwrite`、`allow_multi_block`、`on_compile_error`（`rollback` \| `keep`）、`confirm`。`lad-spec` 现同时支持 A 与 B（B 自动编译为 `.s7dcl` + `<root />` `.s7res`），`.s7dcl`/`lad-spec` 内置防崩静态校验。默认 dry-run；支持 `expected_hash`（取自 `d_read_block.content_hash` 或 `"absent"`，不匹配按 `state_changed` 拒写并返回 `written_source_hash`/`written_hash` 于成功时）；B 侧 `.scl` `confirm: true` 走全事务备份与回滚 |
+| `d_write_block` | 写块：支持 `block`、`format`（`scl`/`s7dcl`/`xml`/`lad-spec`）、`content`/`source_path`、`edits`（手术式局部补丁数组 `[{ old_text, new_text, replace_all? }]`，干跑与实写均返回 unified diff）、`res_content`、`plc`、`group`、`overwrite`、`read_back`（写后回读比对归一化差异）、`allow_protected_overwrite`、`allow_library_instance_overwrite`、`allow_ob_source`、`allow_unbacked_overwrite`、`allow_multi_block`、`on_compile_error`（`rollback` \| `keep`）、`confirm`。`lad-spec` 同时支持 A 与 B（B 自动编译为 `.s7dcl` + `<root />` `.s7res`），`.s7dcl`/`lad-spec` 内置防崩静态校验。默认 dry-run；支持 `expected_hash`（取自 `d_read_block.content_hash` 或 `"absent"`，不匹配按 `state_changed` 拒写并返回 `written_source_hash`/`written_hash`）；B 侧 `.scl` `confirm: true` 走全事务备份与回滚 |
 | `d_compile` | 编译并返回诊断（A: `compile_plc` / B: `CompileAndDiagnosePlc` / C: `compile_check`）；`plc` |
 | `d_save` | 保存工程；存在 `pending_recovery.json` 时默认阻断以免覆盖磁盘旧块；支持 `allow_dirty_save` 与 `clear_pending_recovery` |
 | `d_offline` | 转离线（`plc`） |
 | `d_download` | 下载到 PLC（缺网卡/IP 直接报错；A 需 `allow_physical_plc: true`；支持 `allow_cpu_stop`、`start_cpu_after_download` 及可选 `password` / `plc_master_secret_password` / `module_read_password` / `module_write_password` 透传，`confirm`） |
 | `d_finish` | 收尾三连：转离线 → 编译（`requireZeroErrors` 默认 `true`）→ 保存；存在 `pending_recovery.json` 时默认阻断保存（支持 `allow_dirty_save`） |
-| `d_diag` | 统一诊断面板：`mode`（`all` \| `online` \| `plc_web` \| `audit`）。聚合 (1) TIA 上游在线状态（已连接时）；(2) 可选 PLC Web API `https://<plc_ip>/api/jsonrpc`（显式传 `plc_ip` 才调用，支持 `username`/`password`/`allow_insecure_tls`/`buffer_count`/`language`，并扩展 `read_vars` 按符号直读优化 DB 变量、`browse_var` 浏览与 `include_alarms` 查报警）；(3) `pending_recovery.json` 与 `runtime/d.log` 审计尾部及 `usageSummary`（`audit_limit`、`audit_event`）。无需先 `d_connect` |
+| `d_diag` | 统一诊断面板：`mode`（`all` \| `online` \| `plc_web` \| `audit`）。聚合 (1) TIA 上游在线状态（已连接时）；(2) 可选 PLC Web API `https://<plc_ip>/api/jsonrpc`（显式传 `plc_ip` 才调用，支持 `username`/`password`/`allow_insecure_tls`/`buffer_count`/`language`，并扩展 `read_vars` 按符号直读优化 DB 变量、`browse_var` 浏览与 `include_alarms` 查报警）；(3) `pending_recovery.json` 与 `runtime/d.log` 哈希链完整性（`chainIntegrity`）、审计尾部及 `usageSummary`（`audit_limit`、`audit_event`）。无需先 `d_connect` |
 
 `d_call` 是全功能的保证，B 维持默认 **`lite` 档（65 个可见工具）**：不在 lite 档的绝大多数 L2 工具会通过 B 的 `CallTool` 转发；但 B 源码 `McpServer.ToolBridge.cs` 会拒绝经 `CallTool` 转发 `InvokeObject`/`InvokeService(..., allowWrite: true)`，且编译门始终使用 `lite` 档内置的 `CompileAndDiagnosePlc`。
 
@@ -83,7 +83,7 @@ D 把会话与事务护栏收进代码：切上游自动断开上一个受管会
   - 支持 `OUTCOME_UNKNOWN` 禁重放：写透传遇超时或断连立刻中止重试（哪怕传入 `retries > 0`），返回 `outcome_unknown: true, retry_prohibited: true`，强制先查现状。
   - 危险导出路径拦截（盘符根、`Windows`、`Program Files`、TIA 安装目录、`..` 穿越）与 `diskVerification` 导出落盘校验。
   - 暴露 4 个标准 MCP Workflow Prompts（`tia_audit_project`、`tia_safe_edit_block`、`tia_block_impact`、`tia_diagnose_plc`）。
-- **审计日志** `runtime/d.log`：每行 JSON 记录调用、锁失能、回 fallback 与恢复状态；超 5MB 自动轮转 `d.log.1`。
+- **哈希链审计日志** `runtime/d.log`：每行 JSON 带 SHA-256 `prev_hash` / `entry_hash` 哈希链，记录调用、锁失能、回退与恢复状态；超 5MB 自动轮转 `d.log.1`，并由 `d_diag(mode:'audit')` 的 `chainIntegrity` 自动验链。
 
 ## 配置（`d.config.json`）
 

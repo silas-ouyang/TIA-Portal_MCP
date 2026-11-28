@@ -1,4 +1,4 @@
-# TIA MCP 网关 D v1.4.3
+# TIA MCP 网关 D v1.4.4（目录名保持 `TIA-MCP-Gateway-D-v1.4.3` 以兼容现有宿主配置）
 
 把三套西门子 TIA Portal 的 MCP 服务器收进**一个入口**，让 AI（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / Codex / Gemini CLI / WorkBuddy / opencode / DeepSeek Harness）能读写 PLC 程序、编译、下载。
 
@@ -108,11 +108,11 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 | `d_call` | **透传任意上游任意工具**（B 不在 lite 档的工具自动走 `CallTool` 转发，支持 `retries` 指数退避，但变更工具超时按 `OUTCOME_UNKNOWN` 禁止自动重试；拦截危险导出路径；自动剥离 A `archive_project` 双后缀并附加 `needs_user_action` 指引；lite 下 `InvokeObject/InvokeService(allowWrite:true)` 仍受 B 的 `ToolBridge` 拦截） |
 | `d_tree` | 工程结构 |
 | `d_read_block` | 读块逻辑（返回 `content_hash` 乐观并发锁指纹与 `diskVerification` 落盘检验；超 `maxItemChars` 整项省略且 `content_hash=null`；B 默认可读梯形图骨架；传 `format:'s7dcl'` 自动解析子组，遇 V20 SCL 不支持 `s7dcl` 时默认精准报错引导改用 `xml` 或传 `fallback_to_xml:true`） |
-| `d_write_block` | 写块（自动加 BOM + 默认 dry-run 计划；`lad-spec` 现同时支持 A/B 并内置防崩校验；B 侧 `.scl` `confirm:true` 走声明校验、删前 XML 备份、`CompileAndDiagnosePlc` 编译门与失败自动 XML 回滚；支持 `expected_hash` 乐观并发校验与 `written_source_hash`/`written_hash` 回传） |
+| `d_write_block` | 写块（自动加 BOM + 默认 dry-run 计划；支持 `edits` 局部手术式补丁与 unified diff、`read_back:true` 写后回读比对、Know-How/库实例防误覆写守卫；`lad-spec` 现同时支持 A/B 并内置防崩校验；B 侧 `.scl` `confirm:true` 走声明校验、删前 XML 备份、`CompileAndDiagnosePlc` 编译门与失败自动 XML 回滚；支持 `expected_hash` 乐观并发校验与 `written_source_hash`/`written_hash` 回传） |
 | `d_compile` / `d_save` / `d_offline` | 编译 / 保存（受 `pending_recovery.json` 阻断保护，支持 `allow_dirty_save` 与 `clear_pending_recovery`） / 离线 |
 | `d_download` | 下载到 PLC（缺网卡/IP 参数直接报错，不猜；A 上 `target_interface` 填 PLC IP(V15–V20) 或接口名(V21，如 `PN/IE_1` / `1 X1`)，B 上固定映射 `targetIpAddress`、V20/V21 一律填 PLC IP；A 需 `allow_physical_plc:true` 才写真机；支持可选密码安全透传） |
 | `d_finish` | 收尾三连（转离线 → 编译 0 错 → 保存；遇 `pending_recovery.json` 默认阻断保存） |
-| `d_diag` | 统一诊断面板（`mode: all\|online\|plc_web\|audit`）：TIA 在线状态（已连接时）+ 可选 PLC Web API（`/api/jsonrpc`，需显式传 `plc_ip`，支持 `read_vars` / `browse_var` / `include_alarms`）+ 本地 `pending_recovery.json` 与 `runtime/d.log` 结构化审计尾部及 `usageSummary`；无需先 `d_connect` |
+| `d_diag` | 统一诊断面板（`mode: all\|online\|plc_web\|audit`）：TIA 在线状态（已连接时）+ 可选 PLC Web API（`/api/jsonrpc`，需显式传 `plc_ip`，支持 `read_vars` / `browse_var` / `include_alarms`）+ 本地 `pending_recovery.json` 与 `runtime/d.log` 哈希链完整性（`chainIntegrity`）、审计尾部及 `usageSummary`；无需先 `d_connect` |
 
 ---
 
@@ -149,8 +149,8 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 
 ## 版本与来源
 
-- 网关 D：v1.4.3，零第三方依赖 Node（`1+10` 模块化结构：`gateway.js` 薄入口 + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts}.js`）
+- 网关 D：v1.4.4，零第三方依赖 Node（`1+10` 模块化结构：`gateway.js` 薄入口 + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts}.js`）
 - 上游 A：tia-portal-mcp v1.4.1（Python / PyInstaller）
 - 上游 B：TIA_MCP_Delivery v2.7.11（.NET Framework 4.8，MIT；含 `upstreams/b/tools` C# 源码参考）
 - 已在 TIA Portal V20 上验证：连接、读工程树、读写块（SCL / S7DCL / 中文分组）、编译、收尾保存、安全门（坏块拒绝保存）、HMI 设备与画面、多进程并发锁
-- 自检：隔离 `D_RUNTIME_DIR` 运行 `gateway/runtime/node.exe gateway/smoke-test.js` 与 `test-gateway-offline.js`，覆盖 `1+10` 纯函数单测、`F1–F18` Mock 故障注入矩阵与离线 B 检查（不依赖 TIA 在运行，具体断言数量与通过情况以脚本末尾实测输出为准）
+- 自检：隔离 `D_RUNTIME_DIR` 运行 `gateway/runtime/node.exe gateway/smoke-test.js` 与 `test-gateway-offline.js`，覆盖 `1+10` 纯函数单测、`F1–F21` Mock 故障注入矩阵与离线 B 检查（不依赖 TIA 在运行，具体断言数量与通过情况以脚本末尾实测输出为准）

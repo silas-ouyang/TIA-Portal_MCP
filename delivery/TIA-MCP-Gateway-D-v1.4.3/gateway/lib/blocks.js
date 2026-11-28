@@ -170,29 +170,63 @@ function parseSclDeclarations(content) {
 function extractBlockAttributes(attrs) {
   let number = null;
   let autoNumber = null;
+  let isLibraryInstance = false;
+  let libraryConformance = null;
+  const libraryTypeInfo = {};
+
+  const recordAttr = (rawKey, val) => {
+    const k = String(rawKey || '').trim().toLowerCase();
+    if (!k) return;
+    if (k === 'number' && val !== undefined && val !== null) {
+      const n = Number(val);
+      if (!Number.isNaN(n)) number = n;
+    } else if (k === 'autonumber' && val !== undefined && val !== null) {
+      if (typeof val === 'boolean') autoNumber = val;
+      else if (typeof val === 'string') {
+        if (/^true$/i.test(val)) autoNumber = true;
+        else if (/^false$/i.test(val)) autoNumber = false;
+      }
+    } else if (k === 'islibrarytypeinstance' || k === 'islibraryinstance') {
+      if (val === true || /^true$/i.test(String(val))) {
+        isLibraryInstance = true;
+        libraryTypeInfo[rawKey] = val;
+      }
+    } else if (k === 'libraryconformance') {
+      if (val !== undefined && val !== null && String(val).trim() !== '' && !/^(none|false)$/i.test(String(val).trim())) {
+        libraryConformance = String(val).trim();
+        isLibraryInstance = true;
+        libraryTypeInfo.libraryConformance = libraryConformance;
+      }
+    } else if (k === 'librarytype' || k === 'librarytypeversion' || k === 'typeversion' || k === 'librarystate') {
+      if (val !== undefined && val !== null && String(val).trim() !== '' && !/^(none|false)$/i.test(String(val).trim())) {
+        isLibraryInstance = true;
+        libraryTypeInfo[rawKey] = val;
+      }
+    } else if (k === 'inwork') {
+      if (val === true || /^true$/i.test(String(val))) {
+        isLibraryInstance = true;
+        libraryTypeInfo.inWork = true;
+      }
+    }
+  };
+
   if (Array.isArray(attrs)) {
     for (const item of attrs) {
       if (!item || typeof item !== 'object') continue;
-      const k = String(item.name ?? item.Name ?? '').toLowerCase();
-      const v = item.value ?? item.Value;
-      if (k === 'number' && v !== undefined && v !== null) {
-        const n = Number(v);
-        if (!Number.isNaN(n)) number = n;
-      } else if (k === 'autonumber' && v !== undefined && v !== null) {
-        if (typeof v === 'boolean') autoNumber = v;
-        else if (typeof v === 'string') {
-          if (/^true$/i.test(v)) autoNumber = true;
-          else if (/^false$/i.test(v)) autoNumber = false;
-        }
-      }
+      recordAttr(item.name ?? item.Name ?? '', item.value ?? item.Value);
     }
   } else if (attrs && typeof attrs === 'object') {
-    const numVal = attrs.Number ?? attrs.number;
-    const autoVal = attrs.AutoNumber ?? attrs.autoNumber;
-    if (numVal !== undefined && numVal !== null && !Number.isNaN(Number(numVal))) number = Number(numVal);
-    if (typeof autoVal === 'boolean') autoNumber = autoVal;
+    for (const [k, v] of Object.entries(attrs)) {
+      recordAttr(k, v);
+    }
   }
-  return { number, autoNumber };
+  return {
+    number,
+    autoNumber,
+    isLibraryInstance,
+    libraryConformance,
+    libraryTypeInfo: Object.keys(libraryTypeInfo).length ? libraryTypeInfo : null,
+  };
 }
 
 /**
@@ -225,7 +259,13 @@ function findBlockInHierarchy(payload, targetBlockName) {
         if (!name) continue;
         const originPath = groupPath ? `${groupPath}/${name}` : name;
         const rawConsistent = b.isConsistent ?? b.IsConsistent;
+        const rawProtected = b.isKnowHowProtected ?? b.IsKnowHowProtected;
+        const rawLib = b.isLibraryInstance ?? b.IsLibraryInstance;
         const attrs = extractBlockAttributes(b.attributes ?? b.Attributes);
+        const isLib =
+          typeof rawLib === 'boolean'
+            ? rawLib || attrs.isLibraryInstance
+            : Boolean(attrs.isLibraryInstance || b.libraryType || b.LibraryType || b.libraryTypeVersion || b.LibraryTypeVersion);
         const entry = {
           name,
           originGroup: groupPath,
@@ -233,6 +273,9 @@ function findBlockInHierarchy(payload, targetBlockName) {
           typeName: b.typeName ?? b.TypeName ?? null,
           programmingLanguage: b.programmingLanguage ?? b.ProgrammingLanguage ?? null,
           isConsistent: typeof rawConsistent === 'boolean' ? rawConsistent : null,
+          isKnowHowProtected: typeof rawProtected === 'boolean' ? rawProtected : null,
+          isLibraryInstance: isLib,
+          libraryTypeInfo: attrs.libraryTypeInfo,
           number: attrs.number,
           autoNumber: attrs.autoNumber,
         };
@@ -444,6 +487,301 @@ function isEngineeringNotSupportedError(text) {
     return false;
   }
   return true;
+}
+
+/* ------------------------------------------------------------------ */
+/* 纯函数：统一 Diff / 受保护补丁 / 写后回读对比 / 保护块守卫          */
+/* ------------------------------------------------------------------ */
+
+function computeLineDiffOps(aLines, bLines) {
+  let prefix = 0;
+  const minLen = Math.min(aLines.length, bLines.length);
+  while (prefix < minLen && aLines[prefix] === bLines[prefix]) prefix++;
+
+  let suffix = 0;
+  while (
+    suffix < aLines.length - prefix &&
+    suffix < bLines.length - prefix &&
+    aLines[aLines.length - 1 - suffix] === bLines[bLines.length - 1 - suffix]
+  ) {
+    suffix++;
+  }
+
+  const ops = [];
+  for (let i = 0; i < prefix; i++) {
+    ops.push({ type: ' ', line: aLines[i], oldLine: i + 1, newLine: i + 1 });
+  }
+
+  const midA = aLines.slice(prefix, aLines.length - suffix);
+  const midB = bLines.slice(prefix, bLines.length - suffix);
+
+  if (midA.length === 0 && midB.length === 0) {
+    // nothing in middle
+  } else if (midA.length * midB.length <= 200000) {
+    const m = midA.length;
+    const n = midB.length;
+    const dp = Array.from({ length: m + 1 }, () => new Int32Array(n + 1));
+    for (let i = m - 1; i >= 0; i--) {
+      for (let j = n - 1; j >= 0; j--) {
+        dp[i][j] = midA[i] === midB[j] ? 1 + dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
+      }
+    }
+    let i = 0;
+    let j = 0;
+    while (i < m && j < n) {
+      if (midA[i] === midB[j]) {
+        ops.push({ type: ' ', line: midA[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+        i++;
+        j++;
+      } else if (dp[i + 1][j] >= dp[i][j + 1]) {
+        ops.push({ type: '-', line: midA[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+        i++;
+      } else {
+        ops.push({ type: '+', line: midB[j], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+        j++;
+      }
+    }
+    while (i < m) {
+      ops.push({ type: '-', line: midA[i], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+      i++;
+    }
+    while (j < n) {
+      ops.push({ type: '+', line: midB[j], oldLine: prefix + i + 1, newLine: prefix + j + 1 });
+      j++;
+    }
+  } else {
+    for (let i = 0; i < midA.length; i++) {
+      ops.push({ type: '-', line: midA[i], oldLine: prefix + i + 1, newLine: prefix + 1 });
+    }
+    for (let j = 0; j < midB.length; j++) {
+      ops.push({ type: '+', line: midB[j], oldLine: prefix + midA.length + 1, newLine: prefix + j + 1 });
+    }
+  }
+
+  const tailOldStart = aLines.length - suffix;
+  const tailNewStart = bLines.length - suffix;
+  for (let k = 0; k < suffix; k++) {
+    ops.push({ type: ' ', line: aLines[tailOldStart + k], oldLine: tailOldStart + k + 1, newLine: tailNewStart + k + 1 });
+  }
+  return ops;
+}
+
+function buildUnifiedDiff(beforeText, afterText, opts = {}) {
+  const aClean = String(beforeText == null ? '' : beforeText).replace(/^\uFEFF/, '');
+  const bClean = String(afterText == null ? '' : afterText).replace(/^\uFEFF/, '');
+  const identical = aClean === bClean;
+  const aNorm = aClean.replace(/\r\n/g, '\n');
+  const bNorm = bClean.replace(/\r\n/g, '\n');
+  const lineEndingOnly = !identical && aNorm === bNorm;
+
+  if (identical || lineEndingOnly) {
+    return { identical, lineEndingOnly, addedLines: 0, removedLines: 0, diff: '', truncated: false };
+  }
+
+  const contextLines = Number.isInteger(opts.contextLines) && opts.contextLines >= 0 ? opts.contextLines : 3;
+  const maxLines = Number.isInteger(opts.maxLines) && opts.maxLines > 0 ? opts.maxLines : 80;
+  const maxChars = Number.isInteger(opts.maxChars) && opts.maxChars > 0 ? opts.maxChars : 6000;
+
+  const aLines = aNorm.split('\n');
+  const bLines = bNorm.split('\n');
+  const ops = computeLineDiffOps(aLines, bLines);
+
+  const changeIndices = [];
+  let addedLines = 0;
+  let removedLines = 0;
+  for (let i = 0; i < ops.length; i++) {
+    if (ops[i].type !== ' ') {
+      changeIndices.push(i);
+      if (ops[i].type === '+') addedLines++;
+      else removedLines++;
+    }
+  }
+
+  if (changeIndices.length === 0) {
+    return { identical: true, lineEndingOnly: false, addedLines: 0, removedLines: 0, diff: '', truncated: false };
+  }
+
+  const ranges = [];
+  for (const idx of changeIndices) {
+    const start = Math.max(0, idx - contextLines);
+    const end = Math.min(ops.length - 1, idx + contextLines);
+    if (ranges.length > 0 && start <= ranges[ranges.length - 1].end + 1) {
+      ranges[ranges.length - 1].end = Math.max(ranges[ranges.length - 1].end, end);
+    } else {
+      ranges.push({ start, end });
+    }
+  }
+
+  const outLines = [];
+  for (const r of ranges) {
+    const slice = ops.slice(r.start, r.end + 1);
+    const oldStart = slice[0].oldLine;
+    const newStart = slice[0].newLine;
+    const oldCount = slice.filter((o) => o.type !== '+').length;
+    const newCount = slice.filter((o) => o.type !== '-').length;
+    outLines.push(`@@ -${oldStart},${oldCount} +${newStart},${newCount} @@`);
+    for (const o of slice) {
+      outLines.push(`${o.type}${o.line}`);
+    }
+  }
+
+  let truncated = false;
+  let kept = [];
+  let charCount = 0;
+  for (const line of outLines) {
+    const nextChars = charCount + line.length + (kept.length > 0 ? 1 : 0);
+    if (kept.length >= maxLines || nextChars > maxChars) {
+      truncated = true;
+      break;
+    }
+    kept.push(line);
+    charCount = nextChars;
+  }
+  if (truncated) {
+    kept.push('... (diff truncated)');
+  }
+
+  return {
+    identical: false,
+    lineEndingOnly: false,
+    addedLines,
+    removedLines,
+    diff: kept.join('\n'),
+    truncated,
+  };
+}
+
+function applyBlockEdits(baseText, edits, opts = {}) {
+  if (!Array.isArray(edits) || edits.length === 0) {
+    return { ok: false, reason: 'invalid_edit', editIndex: 0, error: 'edits 必须是非空数组' };
+  }
+  const baseClean = String(baseText == null ? '' : baseText).replace(/^\uFEFF/, '');
+  let current = baseClean;
+
+  for (let i = 0; i < edits.length; i++) {
+    const item = edits[i];
+    if (!item || typeof item !== 'object') {
+      return { ok: false, reason: 'invalid_edit', editIndex: i, error: `edits[${i}] 必须是对象` };
+    }
+    const oldText = item.old_text !== undefined ? item.old_text : item.oldText;
+    const newText = item.new_text !== undefined ? item.new_text : item.newText;
+    const replaceAll = item.replace_all === true || item.replaceAll === true;
+
+    if (typeof oldText !== 'string' || oldText.length === 0) {
+      return { ok: false, reason: 'invalid_edit', editIndex: i, error: `edits[${i}].old_text 必须是非空字符串` };
+    }
+    if (typeof newText !== 'string') {
+      return { ok: false, reason: 'invalid_edit', editIndex: i, error: `edits[${i}].new_text 必须是字符串` };
+    }
+
+    let count = 0;
+    let searchPos = 0;
+    while (true) {
+      const idx = current.indexOf(oldText, searchPos);
+      if (idx < 0) break;
+      count++;
+      searchPos = idx + oldText.length;
+    }
+
+    if (count === 0) {
+      return {
+        ok: false,
+        reason: 'patch_not_found',
+        editIndex: i,
+        error: `edits[${i}] 未在目标块源码中匹配到 old_text（长度 ${oldText.length}），请先用 d_read_block 获取最新内容后精确匹配`,
+      };
+    }
+    if (count > 1 && !replaceAll) {
+      return {
+        ok: false,
+        reason: 'patch_ambiguous',
+        editIndex: i,
+        matchCount: count,
+        error: `edits[${i}].old_text 匹配到 ${count} 处（存在歧义），请补充更多上下文使匹配唯一，或显式传 replace_all: true`,
+      };
+    }
+
+    // 用 split/join 避免 String.prototype.replace 对 $& / $1 的特殊转义
+    current = current.split(oldText).join(newText);
+  }
+
+  const diff = buildUnifiedDiff(baseClean, current, opts);
+  return {
+    ok: true,
+    content: current,
+    appliedEdits: edits.length,
+    beforeHash: sha256Text(baseClean),
+    afterHash: sha256Text(current),
+    changed: baseClean !== current,
+    diff,
+  };
+}
+
+function compareReadBack(submittedText, observedText, opts = {}) {
+  const sub = String(submittedText == null ? '' : submittedText).replace(/^\uFEFF/, '');
+  const obs = String(observedText == null ? '' : observedText).replace(/^\uFEFF/, '');
+  const exactMatch = sub === obs;
+  const lineEndingNormalizedMatch = sub.replace(/\r\n/g, '\n') === obs.replace(/\r\n/g, '\n');
+  const status = exactMatch ? 'matched' : lineEndingNormalizedMatch ? 'normalized_match' : 'differed';
+  const diffInfo = !exactMatch ? buildUnifiedDiff(sub, obs, { maxLines: opts.maxLines ?? 60, maxChars: opts.maxChars ?? 5000 }) : null;
+
+  return {
+    status,
+    exactMatch,
+    lineEndingNormalizedMatch,
+    submittedHash: sha256Text(sub),
+    observedHash: sha256Text(obs),
+    submittedChars: sub.length,
+    observedChars: obs.length,
+    diff: diffInfo ? diffInfo.diff : '',
+    diffTruncated: diffInfo ? diffInfo.truncated : false,
+    addedLines: diffInfo ? diffInfo.addedLines : 0,
+    removedLines: diffInfo ? diffInfo.removedLines : 0,
+  };
+}
+
+function checkProtectedBlockGuard(preflight, opts = {}) {
+  const warnings = [];
+  if (!preflight || preflight.exists === false) {
+    return { allowed: true, warnings };
+  }
+  const allowProtected = opts.allow_protected_overwrite === true || opts.allowProtectedOverwrite === true;
+  const allowLibrary =
+    opts.allow_library_instance_overwrite === true || opts.allowLibraryInstanceOverwrite === true;
+
+  if (preflight.isKnowHowProtected === true) {
+    if (!allowProtected) {
+      return {
+        allowed: false,
+        code: 'know_how_protected',
+        reason:
+          `目标块 "${preflight.originPath || preflight.blockName || ''}" 启用了 Know-How 保护（IsKnowHowProtected=true），` +
+          'TIA Openness 不允许明文导出备份且直接覆写可能破坏受保护块。如确认强行覆盖，请显式传入 allow_protected_overwrite: true。',
+        warnings,
+      };
+    }
+    warnings.push(
+      `目标块 "${preflight.originPath || preflight.blockName || ''}" 启用了 Know-How 保护，已按显式 allow_protected_overwrite=true 放行。`
+    );
+  }
+
+  if (preflight.isLibraryInstance === true) {
+    if (!allowLibrary) {
+      return {
+        allowed: false,
+        code: 'library_instance_protected',
+        reason:
+          `目标块 "${preflight.originPath || preflight.blockName || ''}" 为受控库类型实例（Library Type Instance），` +
+          '直接覆写可能破坏库版本一致性或 InWork 测试实例。如确认覆写，请显式传入 allow_library_instance_overwrite: true。',
+        warnings,
+      };
+    }
+    warnings.push(
+      `目标块 "${preflight.originPath || preflight.blockName || ''}" 为库类型实例，已按显式 allow_library_instance_overwrite=true 放行。`
+    );
+  }
+
+  return { allowed: true, warnings };
 }
 
 /* ------------------------------------------------------------------ */
@@ -933,6 +1271,9 @@ function createBlockHandlers(ctx) {
       autoNumber: null,
       pinnedBlockNumber: null,
       isConsistent: null,
+      isKnowHowProtected: null,
+      isLibraryInstance: false,
+      libraryTypeInfo: null,
       crossReferenceAvailable: null,
       crossReferenceCount: null,
       existingAncillaryBlocks: [],
@@ -993,6 +1334,9 @@ function createBlockHandlers(ctx) {
     base.relocate = base.targetGroup !== (m.originGroup || '');
     base.blockType = m.typeName;
     base.isConsistent = m.isConsistent;
+    base.isKnowHowProtected = m.isKnowHowProtected;
+    base.isLibraryInstance = !!m.isLibraryInstance;
+    base.libraryTypeInfo = m.libraryTypeInfo || null;
     base.number = m.number;
     base.autoNumber = m.autoNumber;
     if (m.autoNumber === false && m.number !== null) {
@@ -1007,9 +1351,17 @@ function createBlockHandlers(ctx) {
         if (infoObj && typeof infoObj === 'object') {
           const ic = infoObj.isConsistent ?? infoObj.IsConsistent;
           if (typeof ic === 'boolean') base.isConsistent = ic;
+          const kp = infoObj.isKnowHowProtected ?? infoObj.IsKnowHowProtected;
+          if (typeof kp === 'boolean') base.isKnowHowProtected = kp;
+          const libFlag = infoObj.isLibraryInstance ?? infoObj.IsLibraryInstance;
+          if (typeof libFlag === 'boolean' && libFlag) base.isLibraryInstance = true;
           const tn = infoObj.typeName ?? infoObj.TypeName;
           if (tn) base.blockType = tn;
           const attrs = extractBlockAttributes(infoObj.attributes ?? infoObj.Attributes);
+          if (attrs.isLibraryInstance) base.isLibraryInstance = true;
+          if (attrs.libraryTypeInfo) {
+            base.libraryTypeInfo = { ...(base.libraryTypeInfo || {}), ...attrs.libraryTypeInfo };
+          }
           if (attrs.number !== null) base.number = attrs.number;
           if (attrs.autoNumber !== null) base.autoNumber = attrs.autoNumber;
           if (base.autoNumber === false && base.number !== null) {
@@ -1704,7 +2056,22 @@ function createBlockHandlers(ctx) {
 
     let content = args.content;
     let resolvedSourcePath = null;
-    if (!content && args.source_path !== undefined && args.source_path !== null) {
+    let loadedSourceText = null;
+    const hasEdits = args.edits !== undefined;
+
+    if (hasEdits) {
+      if (!Array.isArray(args.edits) || args.edits.length === 0) {
+        return fail('edits 必须是非空数组（每项含 old_text / new_text）');
+      }
+      if (content !== undefined && content !== null && content !== '') {
+        return fail('edits 与 content 不能同时传入，请二选一（edits 可配合 source_path 使用，或留空自动读取工程当前块）');
+      }
+      if (format === 'lad-spec') {
+        return fail('edits 补丁模式仅支持 scl / s7dcl / xml 格式，不支持 lad-spec');
+      }
+    }
+
+    if ((!content || hasEdits) && args.source_path !== undefined && args.source_path !== null) {
       const srcPath = typeof args.source_path === 'string' ? args.source_path.trim() : '';
       if (!srcPath) return fail('source_path 不能为空');
       if (!isAbsoluteSourcePath(srcPath)) {
@@ -1714,13 +2081,124 @@ function createBlockHandlers(ctx) {
       }
       resolvedSourcePath = srcPath;
       try {
-        content = fs.readFileSync(srcPath, 'utf8').replace(/^\uFEFF/, '');
+        loadedSourceText = fs.readFileSync(srcPath, 'utf8').replace(/^\uFEFF/, '');
       } catch (e) {
         return fail(`读不到 source_path：${e.message}`);
       }
-      if (!content) return fail(`source_path 文件内容为空：${srcPath}`);
+      if (!loadedSourceText) return fail(`source_path 文件内容为空：${srcPath}`);
+      if (!hasEdits) content = loadedSourceText;
     }
-    if (!content) return fail('缺少 content 或 source_path');
+
+    let patchInfo = null;
+    let autoPatchedResContent = null;
+
+    if (hasEdits) {
+      let baseText = loadedSourceText;
+      if (baseText === null) {
+        if (active === 'b' && format === 'scl') {
+          return failJson(
+            'B 侧 .scl 无法直接在线导出源码（V20 ExportAsDocuments 不支持 SCL 且 DescribeBlockLogic 不含 VAR 声明）。请传 source_path 指定已导出的 .scl 文件后再用 edits，或改用 format="xml" 执行实时读取补丁。',
+            { executed: false, phase: 'patch', reason: 'scl_read_unsupported_for_patch', block }
+          );
+        }
+        const plcName = args.plc || (active === 'b' ? 'PLC' : undefined);
+        const dir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_patch_${slug(rawBlockInput)}`));
+        let files = [];
+        if (active === 'b') {
+          const resolved = await resolveBlockPathB(up, plcName, rawBlockInput, group, block);
+          if (!resolved.ok) {
+            return failJson(resolved.error, {
+              executed: false,
+              phase: 'patch',
+              reason: 'ambiguous',
+              candidates: resolved.candidates,
+            });
+          }
+          const tool = format === 's7dcl' ? 'ExportAsDocuments' : 'ExportBlock';
+          const expRes = await invokeTool(
+            up,
+            tool,
+            { softwarePath: plcName, blockPath: resolved.resolvedBlockPath, exportPath: dir, preservePath: false },
+            600000
+          );
+          files = collectBlockFiles(dir);
+          if (!expRes.ok && files.length === 0) {
+            return failJson(`补丁前导出块失败（${tool}）：${expRes.text.slice(0, 1200)}`, {
+              executed: false,
+              phase: 'patch',
+              reason: 'patch_read_failed',
+              block: resolved.resolvedBlockPath,
+            });
+          }
+        } else if (active === 'a') {
+          const expRes = await invokeTool(
+            up,
+            'export_program_blocks',
+            { target_directory: dir, block_names: [rawBlockInput], ...(plcName ? { plc_name: plcName } : {}) },
+            600000
+          );
+          files = collectBlockFiles(dir);
+          if (!expRes.ok && files.length === 0) {
+            return failJson(`补丁前导出块失败：${expRes.text.slice(0, 1200)}`, {
+              executed: false,
+              phase: 'patch',
+              reason: 'patch_read_failed',
+              block: rawBlockInput,
+            });
+          }
+        } else {
+          return fail('C 的补丁请使用 d_call 调用原生 plc_write(patch_block_logic)。');
+        }
+
+        const diskVer = verifyExportedFiles(files);
+        if (!diskVer.diskVerified) {
+          return failJson('补丁前导出校验失败（空文件或损坏 XML/s7res）', {
+            executed: false,
+            phase: 'patch',
+            reason: 'patch_read_invalid',
+            diskVerification: diskVer,
+          });
+        }
+        const wantExt = EXT_BY_FORMAT[format];
+        const primary = files.find((f) => f && f.name && f.name.toLowerCase().endsWith(wantExt)) || files[0];
+        if (!primary || typeof primary.content !== 'string') {
+          return failJson(`未能读取到用于补丁的 ${wantExt} 源码文本（文件可能超大被省略）`, {
+            executed: false,
+            phase: 'patch',
+            reason: 'patch_read_omitted',
+          });
+        }
+        baseText = primary.content.replace(/^\uFEFF/, '');
+        if (format === 's7dcl' && !args.res_content) {
+          const resEntry = files.find((f) => f && f.name && /\.s7res$/i.test(f.name) && typeof f.content === 'string');
+          if (resEntry) autoPatchedResContent = resEntry.content.replace(/^\uFEFF/, '');
+        }
+      }
+
+      const patchRes = applyBlockEdits(baseText, args.edits);
+      if (!patchRes.ok) {
+        return failJson(patchRes.error, {
+          executed: false,
+          phase: 'patch',
+          reason: patchRes.reason,
+          editIndex: patchRes.editIndex,
+          ...(patchRes.matchCount !== undefined ? { matchCount: patchRes.matchCount } : {}),
+        });
+      }
+      content = patchRes.content;
+      patchInfo = {
+        appliedEdits: patchRes.appliedEdits,
+        beforeHash: patchRes.beforeHash,
+        afterHash: patchRes.afterHash,
+        changed: patchRes.changed,
+        addedLines: patchRes.diff.addedLines,
+        removedLines: patchRes.diff.removedLines,
+        diffTruncated: patchRes.diff.truncated,
+        diff: patchRes.diff.diff,
+      };
+    }
+
+    if (!content) return fail('缺少 content、source_path 或 edits');
     const overwrite = args.overwrite !== false;
     const writtenSourceHash = sha256Text(typeof content === 'string' ? content : JSON.stringify(content));
     const parsedExpectedHash = parseExpectedHash(args.expected_hash);
@@ -1760,26 +2238,137 @@ function createBlockHandlers(ctx) {
       }
     }
 
-    async function computePostWriteHash(okResult) {
-      if (!parsedExpectedHash || !okResult || okResult.isError) return okResult;
+    async function performReadBackCheck(submittedComparableText) {
+      const plcName = args.plc || (active === 'b' ? 'PLC' : undefined);
+      try {
+        if (active === 'b') {
+          const resolved = await resolveBlockPathB(up, plcName, rawBlockInput, group, block);
+          const bp = resolved.ok ? resolved.resolvedBlockPath : rawBlockInput;
+          if (format === 'scl') {
+            if (!canCallTool(up, 'DescribeBlockLogic')) {
+              return { status: 'unavailable', error: 'B 未提供 DescribeBlockLogic 工具' };
+            }
+            const lr = await invokeTool(up, 'DescribeBlockLogic', { softwarePath: plcName, blockPath: bp }, 300000);
+            if (!lr.ok) return { status: 'unavailable', error: lr.text.slice(0, 600) };
+            return {
+              status: 'observed',
+              basis: 'DescribeBlockLogic',
+              exactMatch: null,
+              submittedHash: sha256Text(submittedComparableText),
+              observedHash: sha256Text(lr.text),
+              submittedChars: String(submittedComparableText || '').length,
+              observedChars: lr.text.length,
+              note: 'TIA V20 不支持导出 .scl 源码文件，已通过 DescribeBlockLogic 采集逻辑文本供核验',
+            };
+          }
+          const dir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_rb_${slug(bp)}`));
+          const tool = format === 's7dcl' || format === 'lad-spec' ? 'ExportAsDocuments' : 'ExportBlock';
+          const expRes = await invokeTool(
+            up,
+            tool,
+            { softwarePath: plcName, blockPath: bp, exportPath: dir, preservePath: false },
+            300000
+          );
+          const files = collectBlockFiles(dir);
+          if (!expRes.ok && files.length === 0) {
+            return { status: 'unavailable', error: expRes.text.slice(0, 600) };
+          }
+          const wantExt = format === 'xml' ? '.xml' : '.s7dcl';
+          const targetFile = files.find((f) => f && f.name && f.name.toLowerCase().endsWith(wantExt)) || files[0];
+          if (!targetFile || typeof targetFile.content !== 'string') {
+            return { status: 'unavailable', error: `回读导出文件缺失或超大被省略（${wantExt}）` };
+          }
+          const cmp = compareReadBack(submittedComparableText, targetFile.content);
+          return {
+            ...cmp,
+            basis: tool,
+            file: targetFile.name,
+            filesHash: computeFilesHash(files, format === 'xml' ? 'xml' : 's7dcl'),
+          };
+        }
+        if (active === 'a') {
+          const dir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_rb_${slug(rawBlockInput)}`));
+          const expRes = await invokeTool(
+            up,
+            'export_program_blocks',
+            { target_directory: dir, block_names: [rawBlockInput], ...(plcName ? { plc_name: plcName } : {}) },
+            300000
+          );
+          const files = collectBlockFiles(dir);
+          if (!expRes.ok && files.length === 0) {
+            return { status: 'unavailable', error: expRes.text.slice(0, 600) };
+          }
+          const wantExt = EXT_BY_FORMAT[format] || '.xml';
+          const targetFile = files.find((f) => f && f.name && f.name.toLowerCase().endsWith(wantExt));
+          if (targetFile && typeof targetFile.content === 'string') {
+            const cmp = compareReadBack(submittedComparableText, targetFile.content);
+            return {
+              ...cmp,
+              basis: 'export_program_blocks',
+              file: targetFile.name,
+              filesHash: computeFilesHash(files, 'a'),
+            };
+          }
+          return {
+            status: 'observed',
+            basis: 'export_program_blocks',
+            files: files.map((f) => f.name),
+            observedHash: computeFilesHash(files, 'a'),
+          };
+        }
+        return { status: 'unavailable', error: `当前上游 ${active} 不支持网关级回读` };
+      } catch (e) {
+        return { status: 'unavailable', error: e.message || String(e) };
+      }
+    }
+
+    async function finalizeWriteResult(okResult, opts = {}) {
+      if (!okResult || okResult.isError) return okResult;
+      const wantHash = !!parsedExpectedHash;
+      const wantReadBack = args.read_back === true;
+      if (!wantHash && !wantReadBack && !patchInfo) return okResult;
+
       const body = parseLoose(textOf(okResult));
       if (!body || typeof body !== 'object') return okResult;
-      const basisTag =
-        parsedExpectedHash.tag || (active === 'a' ? 'a' : format === 's7dcl' || format === 'lad-spec' ? 's7dcl' : 'xml');
-      let postHash = null;
-      try {
-        const postProbe = await probeLiveBlockHash({
-          up,
-          active,
-          plc: args.plc || (active === 'b' ? 'PLC' : undefined),
-          block: rawBlockInput,
-          parsedGroup: group,
-          parsedName: block,
-          basisTag,
-        });
-        if (postProbe.ok && postProbe.hash !== 'absent') postHash = postProbe.hash;
-      } catch {}
-      return ok({ ...body, written_source_hash: writtenSourceHash, ...(postHash ? { written_hash: postHash } : {}) });
+
+      const extra = {};
+      if (patchInfo) extra.patch = patchInfo;
+
+      if (wantHash) {
+        extra.written_source_hash = writtenSourceHash;
+        const basisTag =
+          parsedExpectedHash.tag || (active === 'a' ? 'a' : format === 's7dcl' || format === 'lad-spec' ? 's7dcl' : 'xml');
+        let postHash = null;
+        try {
+          const postProbe = await probeLiveBlockHash({
+            up,
+            active,
+            plc: args.plc || (active === 'b' ? 'PLC' : undefined),
+            block: rawBlockInput,
+            parsedGroup: group,
+            parsedName: block,
+            basisTag,
+          });
+          if (postProbe.ok && postProbe.hash !== 'absent') postHash = postProbe.hash;
+        } catch {}
+        if (postHash) extra.written_hash = postHash;
+      }
+
+      if (wantReadBack) {
+        const subText =
+          opts.submittedComparableText !== undefined
+            ? opts.submittedComparableText
+            : typeof content === 'string'
+              ? content
+              : JSON.stringify(content);
+        const rb = await performReadBackCheck(subText);
+        if (rb && rb.filesHash && !extra.written_hash) {
+          extra.written_hash = rb.filesHash;
+        }
+        extra.readBack = rb;
+      }
+
+      return ok({ ...body, ...extra });
     }
 
     /* ---- lad-spec：A 走 write_lad_block，B 经 lad_builder 转 .s7dcl 走 ImportFromDocuments ---- */
@@ -1828,7 +2417,7 @@ function createBlockHandlers(ctx) {
           return ok({ prepared: null, written_source_hash: writtenSourceHash, plan, note: '写入计划，确认后带 confirm:true 重放' });
         }
         const res = await runPlan(plan);
-        return computePostWriteHash(res);
+        return finalizeWriteResult(res);
       }
 
       if (active === 'b') {
@@ -1862,7 +2451,7 @@ function createBlockHandlers(ctx) {
           });
         }
         const res = await runPlan(plan);
-        return computePostWriteHash(res);
+        return finalizeWriteResult(res, { submittedComparableText: renderedLad.s7dcl });
       }
 
       return fail('C 仅支持 XML 格式（plc_write），不支持 lad-spec，请用 d_call 或切到 a / b。');
@@ -1947,7 +2536,24 @@ function createBlockHandlers(ctx) {
         });
       }
 
-      const warnings = [];
+      const protGuard = overwrite
+        ? checkProtectedBlockGuard(preflight, {
+            allow_protected_overwrite: args.allow_protected_overwrite,
+            allowProtectedOverwrite: args.allowProtectedOverwrite,
+            allow_library_instance_overwrite: args.allow_library_instance_overwrite,
+            allowLibraryInstanceOverwrite: args.allowLibraryInstanceOverwrite,
+          })
+        : { allowed: true, warnings: [] };
+      if (!protGuard.allowed) {
+        return failJson(protGuard.reason, {
+          executed: false,
+          phase: 'preflight',
+          reason: protGuard.code,
+          preflight,
+        });
+      }
+
+      const warnings = [...protGuard.warnings];
       if (ancillaryDecls.length > 0 && !allowMultiBlock) {
         warnings.push(
           `单份 .scl 含多块顶层声明（${ancillaryDecls.map((d) => `${d.kind} "${d.name}"`).join(', ')}）` +
@@ -2056,6 +2662,7 @@ function createBlockHandlers(ctx) {
         return ok({
           prepared: written,
           written_source_hash: writtenSourceHash,
+          ...(patchInfo ? { patch: patchInfo } : {}),
           preflight,
           backup: { status: backupPolicy.status, reason: backupPolicy.reason },
           warnings,
@@ -2080,7 +2687,7 @@ function createBlockHandlers(ctx) {
         onCompileError,
         warnings,
       });
-      return computePostWriteHash(sclRes);
+      return finalizeWriteResult(sclRes);
     }
 
     if (format === 's7dcl') {
@@ -2095,13 +2702,59 @@ function createBlockHandlers(ctx) {
       }
     }
 
+    const guardWarnings = [];
+    if (active === 'b' && overwrite && canCallTool(up, 'GetBlockInfo')) {
+      try {
+        const softwarePath = args.plc || 'PLC';
+        let infoPath = group ? `${group}/${block}` : rawBlockInput;
+        if (!group && canCallTool(up, 'GetBlocksWithHierarchy')) {
+          const hierRes = await invokeTool(up, 'GetBlocksWithHierarchy', { softwarePath }, 120000);
+          if (hierRes.ok) {
+            const hier = findBlockInHierarchy(hierRes.text, block);
+            if (hier.valid && hier.match) infoPath = hier.match.originPath;
+          }
+        }
+        const infoCall = await invokeTool(up, 'GetBlockInfo', { softwarePath, blockPath: infoPath }, 120000);
+        if (infoCall.ok) {
+          const infoObj = parseLoose(infoCall.text);
+          if (infoObj && typeof infoObj === 'object') {
+            const attrs = extractBlockAttributes(infoObj.attributes ?? infoObj.Attributes);
+            const pre = {
+              exists: true,
+              blockName: block,
+              originPath: infoPath,
+              isKnowHowProtected: infoObj.isKnowHowProtected ?? infoObj.IsKnowHowProtected ?? null,
+              isLibraryInstance: Boolean(
+                infoObj.isLibraryInstance ?? infoObj.IsLibraryInstance ?? attrs.isLibraryInstance
+              ),
+            };
+            const protGuard = checkProtectedBlockGuard(pre, {
+              allow_protected_overwrite: args.allow_protected_overwrite,
+              allowProtectedOverwrite: args.allowProtectedOverwrite,
+              allow_library_instance_overwrite: args.allow_library_instance_overwrite,
+              allowLibraryInstanceOverwrite: args.allowLibraryInstanceOverwrite,
+            });
+            if (!protGuard.allowed) {
+              return failJson(protGuard.reason, {
+                executed: false,
+                phase: 'preflight',
+                reason: protGuard.code,
+                preflight: pre,
+              });
+            }
+            guardWarnings.push(...protGuard.warnings);
+          }
+        }
+      } catch {}
+    }
+
     const safeBlock = slug(block);
     const dir = ensureDir(path.join(INBOX_DIR, `${stamp()}_${safeBlock}`));
     const fileName = `${safeBlock}${EXT_BY_FORMAT[format]}`;
     const filePath = path.join(dir, fileName);
     const written = writeBlockFile(filePath, content, format);
 
-    let resContent = args.res_content;
+    let resContent = args.res_content || autoPatchedResContent;
     let resAutoLoadedFrom = null;
     if (format === 's7dcl' && !resContent && resolvedSourcePath) {
       const siblingRes = resolvedSourcePath.replace(/\.[^.\\/]+$/, '') + '.s7res';
@@ -2191,6 +2844,8 @@ function createBlockHandlers(ctx) {
       return ok({
         prepared: written,
         written_source_hash: writtenSourceHash,
+        ...(patchInfo ? { patch: patchInfo } : {}),
+        ...(guardWarnings.length ? { warnings: guardWarnings } : {}),
         resFile,
         ...(resAutoLoadedFrom ? { resAutoLoadedFrom } : {}),
         plan,
@@ -2206,7 +2861,7 @@ function createBlockHandlers(ctx) {
     }
 
     const planRes = await runPlan(plan);
-    return computePostWriteHash(planRes);
+    return finalizeWriteResult(planRes);
   }
 
   return {
@@ -2223,6 +2878,10 @@ module.exports = {
   decideBackupPolicy,
   checkSclCompileDiagnostics,
   isEngineeringNotSupportedError,
+  buildUnifiedDiff,
+  applyBlockEdits,
+  compareReadBack,
+  checkProtectedBlockGuard,
   renderLadBlock,
   validateLadSpec,
   validateS7dclSource,

@@ -9,6 +9,7 @@
 const fs = require('fs');
 const https = require('https');
 const { ok, textOf, isToolFailure, parseLoose } = require('./utils');
+const { computeAuditEntryHash } = require('./lock');
 
 const SAFE_HOST_RE = /^[A-Za-z0-9._:\[\]-]{1,128}$/;
 
@@ -87,6 +88,57 @@ function buildUsageSummary(parsed) {
   };
 }
 
+function verifyAuditChain(parsed) {
+  if (!Array.isArray(parsed) || parsed.length === 0) {
+    return {
+      verified: true,
+      valid: true,
+      checkedEntries: 0,
+      legacyEntries: 0,
+      brokenAtIndex: null,
+      lastHash: null,
+    };
+  }
+  let expectedPrev = 'GENESIS';
+  let checkedEntries = 0;
+  let legacyEntries = 0;
+  let brokenAtIndex = null;
+  let valid = true;
+  let lastHash = null;
+
+  for (let i = 0; i < parsed.length; i++) {
+    const entry = parsed[i];
+    if (!entry || typeof entry !== 'object') {
+      valid = false;
+      brokenAtIndex = i;
+      break;
+    }
+    if (typeof entry.entry_hash !== 'string' || !entry.entry_hash) {
+      legacyEntries++;
+      continue;
+    }
+    checkedEntries++;
+    const { prev_hash: prevHash, entry_hash: entryHash, ...rest } = entry;
+    const expectedHash = computeAuditEntryHash(prevHash, rest);
+    if (prevHash !== expectedPrev || String(entryHash).toLowerCase() !== expectedHash) {
+      valid = false;
+      brokenAtIndex = i;
+      break;
+    }
+    expectedPrev = expectedHash;
+    lastHash = expectedHash;
+  }
+
+  return {
+    verified: true,
+    valid,
+    checkedEntries,
+    legacyEntries,
+    brokenAtIndex,
+    lastHash,
+  };
+}
+
 function readAuditTail(logPath, opts = {}) {
   const limit = clampInt(opts.limit, 30, 1, 200);
   const eventFilter = opts.event ? String(opts.event).trim() : '';
@@ -99,6 +151,7 @@ function readAuditTail(logPath, opts = {}) {
       parseErrors: 0,
       recentErrors: 0,
       entries: [],
+      chainIntegrity: verifyAuditChain([]),
       usageSummary: buildUsageSummary([]),
     };
   }
@@ -114,6 +167,10 @@ function readAuditTail(logPath, opts = {}) {
       parseErrors++;
     }
   }
+  const chainIntegrity = verifyAuditChain(parsed);
+  if (parseErrors > 0 && chainIntegrity.valid) {
+    chainIntegrity.valid = false;
+  }
   const filtered = eventFilter ? parsed.filter((e) => e && e.event === eventFilter) : parsed;
   const entries = filtered.slice(-limit);
   const recentErrors = entries.filter((e) => e && (e.ok === false || e.error)).length;
@@ -125,6 +182,7 @@ function readAuditTail(logPath, opts = {}) {
     parseErrors,
     recentErrors,
     entries,
+    chainIntegrity,
     usageSummary: buildUsageSummary(parsed),
   };
 }
@@ -429,6 +487,7 @@ module.exports = {
   createDiagHandler,
   queryPlcWebDiagnostics,
   readAuditTail,
+  verifyAuditChain,
   validatePlcHost,
   splitHostPort,
 };

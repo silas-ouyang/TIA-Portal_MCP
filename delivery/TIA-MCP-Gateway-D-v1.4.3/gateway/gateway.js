@@ -68,6 +68,10 @@ const {
   decideBackupPolicy,
   checkSclCompileDiagnostics,
   isEngineeringNotSupportedError,
+  buildUnifiedDiff,
+  applyBlockEdits,
+  compareReadBack,
+  checkProtectedBlockGuard,
   renderLadBlock,
   validateLadSpec,
   validateS7dclSource,
@@ -76,6 +80,7 @@ const {
   createDiagHandler,
   queryPlcWebDiagnostics,
   readAuditTail,
+  verifyAuditChain,
 } = require('./lib/diag');
 const {
   explainMessage,
@@ -349,7 +354,7 @@ function buildTools(cfg = config, opts = {}) {
     {
       name: 'd_write_block',
       description:
-        '写一个块。网关按博途编码规则落盘（.scl 含中文加 BOM、.s7dcl/.s7res/.xml 一律 BOM）。支持 expected_hash 乐观并发校验（来自 d_read_block.content_hash 或 "absent"），不匹配时返回 state_changed 拦截写入。lad-spec 现已同时支持 A 与 B（自动编译为 .s7dcl+.s7res），.s7dcl/.lad-spec 内置自反馈防崩溃与 % 绝对地址静态校验。B 侧 .scl confirm:true 走事务保护（声明名校验+XML 备份+CompileAndDiagnosePlc 编译门+失败自动 XML 回滚）。默认只返回计划，confirm:true 才真正写入。' +
+        '写一个块。网关按博途编码规则落盘（.scl 含中文加 BOM、.s7dcl/.s7res/.xml 一律 BOM）。支持 content/source_path 整块写入或 edits 局部手术式补丁（预览与落盘均返回 unified diff）。支持 expected_hash 乐观并发校验（不匹配返回 state_changed）、read_back:true 写后回读比对（非致命报告归一化改写），以及 Know-How 保护/库实例防误覆写守卫。lad-spec 同时支持 A/B，B .scl confirm:true 走 XML 备份+CompileAndDiagnosePlc+回滚事务。默认只返回计划，confirm:true 才真正写入。' +
         prefHint,
       inputSchema: {
         type: 'object',
@@ -358,6 +363,20 @@ function buildTools(cfg = config, opts = {}) {
           format: { type: 'string', enum: ['scl', 's7dcl', 'xml', 'lad-spec'] },
           content: { type: 'string', description: '块源码文本' },
           source_path: { type: 'string', description: '或者给一个已有文件的绝对路径' },
+          edits: {
+            type: 'array',
+            description: '局部补丁模式：按顺序精确替换 [{ old_text, new_text, replace_all? }]（支持 scl/s7dcl/xml；未传 source_path 时对 s7dcl/xml 自动读块后打补丁）',
+            items: {
+              type: 'object',
+              properties: {
+                old_text: { type: 'string', description: '待替换的精确原文片段' },
+                new_text: { type: 'string', description: '替换后的新片段' },
+                replace_all: { type: 'boolean', description: '是否替换全部匹配（默认 false，匹配超过 1 处将报歧义）' },
+              },
+              required: ['old_text', 'new_text'],
+              additionalProperties: false,
+            },
+          },
           res_content: { type: 'string', description: 's7dcl 的多语言资源文件内容（含标题/中文注释时必须给）' },
           plc: { type: 'string' },
           group: { type: 'string', description: '目标块组路径' },
@@ -365,6 +384,18 @@ function buildTools(cfg = config, opts = {}) {
           expected_hash: {
             type: 'string',
             description: '乐观并发锁校验：传入 d_read_block 返回的 content_hash，或 "absent"（要求块尚不存在）；不匹配则按 state_changed 拒绝写入',
+          },
+          read_back: {
+            type: 'boolean',
+            description: 'confirm:true 写入后是否重读块并与提交内容对比（返回 readBack 差异摘要与哈希，不阻断写入成功）',
+          },
+          allow_protected_overwrite: {
+            type: 'boolean',
+            description: '是否显式允许覆写 Know-How 保护块（IsKnowHowProtected=true，默认 false 拦截）',
+          },
+          allow_library_instance_overwrite: {
+            type: 'boolean',
+            description: '是否显式允许覆写受控库类型实例（Library Type Instance，默认 false 拦截）',
           },
           allow_ob_source: {
             type: 'boolean',
@@ -462,7 +493,7 @@ function buildTools(cfg = config, opts = {}) {
     {
       name: 'd_diag',
       description:
-        '统一诊断面板：聚合 (1) 当前 TIA 上游在线状态（若已连接）；(2) 可选 PLC Web API（/api/jsonrpc）CPU 模式与诊断缓冲区（需显式传入 plc_ip，仿 s7-mcp-bridge）；(3) 本地 pending_recovery.json 与 runtime/d.log 结构化日志尾部。无需先 d_connect 即可查日志或直连 PLC Web API。',
+        '统一诊断面板：聚合 (1) 当前 TIA 上游在线状态（若已连接）；(2) 可选 PLC Web API（/api/jsonrpc）CPU 模式与诊断缓冲区（需显式传入 plc_ip，仿 s7-mcp-bridge）；(3) 本地 pending_recovery.json 与 runtime/d.log 哈希链完整性（chainIntegrity）及审计尾部。无需先 d_connect 即可查日志或直连 PLC Web API。',
       inputSchema: {
         type: 'object',
         properties: {
@@ -1146,6 +1177,10 @@ if (require.main === module) {
     decideBackupPolicy,
     checkSclCompileDiagnostics,
     isEngineeringNotSupportedError,
+    buildUnifiedDiff,
+    applyBlockEdits,
+    compareReadBack,
+    checkProtectedBlockGuard,
     renderLadBlock,
     validateLadSpec,
     validateS7dclSource,
@@ -1161,6 +1196,7 @@ if (require.main === module) {
     createDiagHandler,
     queryPlcWebDiagnostics,
     readAuditTail,
+    verifyAuditChain,
     explainMessage,
     explainAny,
     formatUserMessage,

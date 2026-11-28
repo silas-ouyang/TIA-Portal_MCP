@@ -1675,6 +1675,106 @@ function makeGatewayClient(tag, extraEnv) {
       await pGw.close();
       return 'presets + prompts + unsafe_path + outcome_unknown ok';
     });
+
+    await runTest('blocks.js applyBlockEdits / buildUnifiedDiff / compareReadBack / checkProtectedBlockGuard', () => {
+      // 1) applyBlockEdits + buildUnifiedDiff + $& safe replacement + truncation
+      const baseSrc = 'FUNCTION "FC_Demo" : Void\nBEGIN\n    #Run := FALSE;\n    #Speed := 100;\nEND_FUNCTION\n';
+      const patched = g.applyBlockEdits(baseSrc, [
+        { old_text: '#Run := FALSE;', new_text: '#Run := TRUE;' },
+        { old_text: '#Speed := 100;', new_text: '#Speed := "$&";' },
+      ]);
+      assert.strictEqual(patched.ok, true);
+      assert.strictEqual(patched.appliedEdits, 2);
+      assert.strictEqual(patched.changed, true);
+      assert(patched.content.includes('#Speed := "$&";'), '$& must not be expanded as replacement pattern');
+      assert(patched.diff.diff.includes('-    #Run := FALSE;') && patched.diff.diff.includes('+    #Run := TRUE;'));
+      assert.strictEqual(patched.diff.addedLines, 2);
+      assert.strictEqual(patched.diff.removedLines, 2);
+
+      const notFound = g.applyBlockEdits(baseSrc, [{ old_text: 'NON_EXISTENT', new_text: 'X' }]);
+      assert.strictEqual(notFound.ok, false);
+      assert.strictEqual(notFound.reason, 'patch_not_found');
+
+      const dupSrc = 'A := 1;\nB := 2;\nA := 1;\n';
+      const ambig = g.applyBlockEdits(dupSrc, [{ old_text: 'A := 1;', new_text: 'A := 9;' }]);
+      assert.strictEqual(ambig.ok, false);
+      assert.strictEqual(ambig.reason, 'patch_ambiguous');
+      assert.strictEqual(ambig.matchCount, 2);
+
+      const repAll = g.applyBlockEdits(dupSrc, [{ old_text: 'A := 1;', new_text: 'A := 9;', replace_all: true }]);
+      assert.strictEqual(repAll.ok, true);
+      assert.strictEqual(repAll.content, 'A := 9;\nB := 2;\nA := 9;\n');
+
+      const bigA = Array.from({ length: 40 }, (_, i) => `L${i}`).join('\n');
+      const bigB = Array.from({ length: 40 }, (_, i) => `M${i}`).join('\n');
+      const truncDiff = g.buildUnifiedDiff(bigA, bigB, { maxLines: 5 });
+      assert.strictEqual(truncDiff.truncated, true);
+      assert(truncDiff.diff.includes('... (diff truncated)'));
+
+      // 2) compareReadBack: matched / normalized_match / differed
+      assert.strictEqual(g.compareReadBack('A\nB', 'A\nB').status, 'matched');
+      const normRb = g.compareReadBack('A\nB', 'A\r\nB');
+      assert.strictEqual(normRb.status, 'normalized_match');
+      assert.strictEqual(normRb.exactMatch, false);
+      assert.strictEqual(normRb.lineEndingNormalizedMatch, true);
+      const diffRb = g.compareReadBack('x : LReal;', 'x : Real;');
+      assert.strictEqual(diffRb.status, 'differed');
+      assert(diffRb.diff.includes('-x : LReal;') && diffRb.diff.includes('+x : Real;'));
+
+      // 3) checkProtectedBlockGuard
+      const khBlocked = g.checkProtectedBlockGuard({ exists: true, originPath: 'FB_KH', isKnowHowProtected: true });
+      assert.strictEqual(khBlocked.allowed, false);
+      assert.strictEqual(khBlocked.code, 'know_how_protected');
+      const khAllowed = g.checkProtectedBlockGuard(
+        { exists: true, originPath: 'FB_KH', isKnowHowProtected: true },
+        { allow_protected_overwrite: true }
+      );
+      assert.strictEqual(khAllowed.allowed, true);
+      assert.strictEqual(khAllowed.warnings.length, 1);
+
+      const libBlocked = g.checkProtectedBlockGuard({ exists: true, originPath: 'FB_Lib', isLibraryInstance: true });
+      assert.strictEqual(libBlocked.allowed, false);
+      assert.strictEqual(libBlocked.code, 'library_instance_protected');
+      const libAllowed = g.checkProtectedBlockGuard(
+        { exists: true, originPath: 'FB_Lib', isLibraryInstance: true },
+        { allow_library_instance_overwrite: true }
+      );
+      assert.strictEqual(libAllowed.allowed, true);
+
+      return 'patch, unified diff, readBack & protected-block guard ok';
+    });
+
+    await runTest('lock.js + diag.js SHA-256 哈希链审计日志写验与篡改定位', () => {
+      const chainRt = path.join(workDir, 'audit-chain-rt');
+      const lm = createLockManager({ runtimeDir: chainRt });
+      lm.audit({ event: 'connect', server: 'b', ok: true });
+      lm.audit({ event: 'write', tool: 'ImportFromDocuments', ok: true });
+      lm.audit({ event: 'finish', ok: true });
+
+      const tailOk = g.readAuditTail(lm.LOG_PATH, { limit: 10 });
+      assert.strictEqual(tailOk.chainIntegrity.verified, true);
+      assert.strictEqual(tailOk.chainIntegrity.valid, true);
+      assert.strictEqual(tailOk.chainIntegrity.checkedEntries, 3);
+      assert.strictEqual(tailOk.chainIntegrity.legacyEntries, 0);
+      assert.strictEqual(tailOk.chainIntegrity.brokenAtIndex, null);
+
+      // 支持历史无 hash 日志前缀 + 篡改检测
+      const lines = fs.readFileSync(lm.LOG_PATH, 'utf8').trim().split('\n');
+      const legacyLine = JSON.stringify({ ts: '2026-01-01T00:00:00Z', event: 'legacy', ok: true });
+      const withLegacy = [legacyLine, ...lines].map((l) => JSON.parse(l));
+      const legCheck = g.verifyAuditChain(withLegacy);
+      assert.strictEqual(legCheck.valid, true);
+      assert.strictEqual(legCheck.legacyEntries, 1);
+      assert.strictEqual(legCheck.checkedEntries, 3);
+
+      // 篡改第 2 条记录的 ok 字段
+      const tampered = lines.map((l) => JSON.parse(l));
+      tampered[1].ok = false;
+      const badCheck = g.verifyAuditChain(tampered);
+      assert.strictEqual(badCheck.valid, false);
+      assert.strictEqual(badCheck.brokenAtIndex, 1);
+      return 'hash-chained audit & tamper detection ok';
+    });
   } finally {
     for (const fn of cleanupHooks) {
       try {

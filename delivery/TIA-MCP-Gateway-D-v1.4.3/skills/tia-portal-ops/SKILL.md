@@ -1,6 +1,6 @@
 ---
 name: tia-portal-ops
-description: 本机三套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.11 238工具全量 / C=Czarnak 19工具批量+内容哈希）的统一操作规则、选型决策、工具映射与冲突裁决。任何涉及博途、TIA Portal、S7-1200/1500、WinCC、PLC 程序读写编译下载的任务，先按本规则选服务器、再按铁律执行；查官方文档可配合旁挂的 siemens-docs-mcp。
+description: 本机三套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.11 238工具全量 / C=Czarnak 21工具批量+内容哈希）的统一操作规则、选型决策、工具映射与冲突裁决。任何涉及博途、TIA Portal、S7-1200/1500、WinCC、PLC 程序读写编译下载的任务，先按本规则选服务器、再按铁律执行；查官方文档可配合旁挂的 siemens-docs-mcp。
 ---
 
 # TIA Portal MCP 统一操作规则（三服务器版）
@@ -21,7 +21,7 @@ d_connect     按版本/.apXX 自动路由并连接（OpenProject 前 B 基础�
 d_use         强制切上游（自动断开上一个受管会话，不杀外部接管会话）
 d_tree        工程结构
 d_read_block  读块（返回 content_hash 乐观并发锁指纹 + diskVerification 落盘检验；超 maxItemChars 整项省略且 content_hash=null；B 默认 DescribeBlockLogic；s7dcl 自动查子组；xml 不传 group 仅查根目录；V20 SCL 失败可传 fallback_to_xml:true 回退 xml）
-d_write_block 写块（自动处理 BOM，默认只出计划；支持 expected_hash 乐观并发校验——取自 content_hash 或 "absent"，不匹配按 state_changed 拒写，成功返回 written_source_hash/written_hash；lad-spec 同时支持 A/B，.s7dcl/lad-spec 内置 wire# 自反馈防崩溃与 % 绝对地址校验；B .scl confirm:true 走 XML 备份+CompileAndDiagnosePlc+回滚 Saga）
+d_write_block 写块（自动处理 BOM，默认只出计划；支持 edits 局部手术式补丁与 unified diff、read_back:true 写后回读对比、Know-How/库实例防误覆写守卫；支持 expected_hash 乐观并发校验——取自 content_hash 或 "absent"，不匹配按 state_changed 拒写，成功返回 written_source_hash/written_hash；lad-spec 同时支持 A/B，.s7dcl/lad-spec 内置 wire# 自反馈防崩溃与 % 绝对地址校验；B .scl confirm:true 走 XML 备份+CompileAndDiagnosePlc+回滚 Saga）
 d_compile     编译并返回诊断（B 走 CompileAndDiagnosePlc）
 d_save        保存（遇 pending_recovery.json 默认阻断；支持 allow_dirty_save / clear_pending_recovery）
 d_offline     转离线
@@ -29,7 +29,7 @@ d_download    下载（缺参数直接报错，不猜；A 上 V15–V20 填 PLC 
 d_finish      收尾三连（转离线→编译 0 错→保存；遇 pending_recovery.json 默认阻断，支持 allow_dirty_save）
 d_call        任意上游任意工具透传（支持 timeoutMs 与 retries 退避，但写工具遇超时/断连触发 OUTCOME_UNKNOWN 禁重放；拦危险导出路径；自动剥离 A archive_project 双后缀并附着人工指引）
 d_list_tools  查某上游可见工具（B 带 filter 时同步查全量 238 工具）
-d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在线状态（已连接时）+ 可选 PLC Web API（/api/jsonrpc，需显式传 plc_ip，支持 read_vars/browse_var/include_alarms）+ pending_recovery.json 与 d.log 审计尾部及 usageSummary 统计；无需先 d_connect
+d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在线状态（已连接时）+ 可选 PLC Web API（/api/jsonrpc，需显式传 plc_ip，支持 read_vars/browse_var/include_alarms）+ pending_recovery.json 与 d.log 哈希链完整性（chainIntegrity）及审计尾部/usageSummary；无需先 d_connect
 ```
 
 要点：
@@ -42,13 +42,14 @@ d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在�
 - **读块与 V20 SCL / 子组边界**：`d_read_block(format:'s7dcl')` 在 B 上未传 `group` 时自动检索 `GetBlocksWithHierarchy` 补齐子组；若为 SCL 块导致 V20 `ExportAsDocuments` 抛 `EngineeringNotSupportedException`，默认 fail-closed 报错引导改用 `format:'xml'` 或显式传 `fallback_to_xml:true`（返回体将标 `actual_format:'xml', fallback_used:true`）。注意 B 原生 `ExportBlock(xml)`（`GetBlock`）与 `ExportAsDocuments` 相同，不传 `group` 时只查根目录不递归子组，子组块直接传 `format:'xml'` 时应显式传 `group`。
 - **下载 `target_interface` 上游差异**：`d_download` 在 **A** 上透传 `target_interface`（`V15–V20` 填 PLC IP，`V21` 填目标接口名如 `PN/IE_1` / `1 X1`）；在 **B** 上固定映射为 `DownloadToPlc(targetIpAddress)`，因此 **V20 与 V21 一律填 PLC IP**（传接口名会报找不到匹配 IP 路由）。
 - **PLCSIM Advanced V7.0 仿真独立于网关 D**：`d_*` 不含虚拟 PLC 启停工具；若在源码仓配合 `plcsim-adv-bridge` 使用（CLI / `--mcp` 13 工具，kebab-case 字符串参数），需有 `--mcp` 或 PLCSIM GUI 常驻持有 `SimulationRuntimeManager`，否则短生命周期 CLI 退出后实例丢失且 `networkMode` 退回 `Softbus`。S7 102（`Sharp7`）读 DB 需 `TCPIPSingleAdapter` + 非优化 DB + `Put/Get`；注意规避宿主机 `192.168.0.0/24` 网卡冲突、APIPA 网卡改静态网段需管理员 UAC 提权，以及 V20 CPU FW V4.0 的默认安全向导（机密组态保护 / 安全通信 / UMAC 访问控制）。
-- **写块先出计划 + 事务回滚 + 脏保存阻断**：
-  - `d_write_block` 不带 `confirm:true` 只做 Phase 0 只读预检并返回 plan。
+- **写块先出计划 + 局部补丁 + 写后回读 + 事务回滚 + 脏保存阻断**：
+  - `d_write_block` 不带 `confirm:true` 只做 Phase 0 只读预检并返回 plan；局部改块可传 `edits: [{ old_text, new_text }]`（B `.s7dcl`/`.xml` 与 A 可自动读块打补丁，B `.scl` 需配合已导出文件的 `source_path`），干跑与实写均返回 unified diff；实写加 `read_back:true` 可在写后重读并与提交文本比对归一化改写（非致命）。
+  - 遇到 `IsKnowHowProtected=true` 的 Know-How 保护块或受控库类型实例（Library Type Instance）时，网关在干跑与实写均默认 fail-closed 拦截，需显式传 `allow_protected_overwrite:true` 或 `allow_library_instance_overwrite:true` 才放行。
   - B 侧 `.scl` 带 `confirm:true` 先校验顶层声明名（默认禁多块源，放行需 `allow_multi_block:true`）、禁 `Software units/` 与 `OB1/Main`，再导出删前 XML 备份（旧块 `IsConsistent=false` 默认 fail-closed，强覆盖需 `allow_unbacked_overwrite:true`），写入后一律走 **`CompileAndDiagnosePlc`**（绝不走 `InvokeService('ICompilable','Compile')`）。目标块报错时默认 `on_compile_error:'rollback'` 自动清残片并 `ImportBlock` 回滚（可设 `'keep'`）。
   - 若连回滚也失败，将写 `pending_recovery.json` 并在 `d_status`/`d_doctor` 暴露 `pendingRecovery`；此时 **`d_save`/`d_finish` 默认拒绝保存**以保住磁盘原 `.apXX` 旧块，直到重写写通该块自动清标，或人工恢复后传 `clear_pending_recovery:true`（强行覆写磁盘才传 `allow_dirty_save:true`）。
 - **编码不用你操心**：含中文的 `.scl` 自动加 BOM，`.s7dcl`/`.s7res`/`.xml` 一律加 BOM。
 - **B 保持默认 `lite` 档（65 可见工具）**：大多数不在 lite 档的 L2 工具由 `d_call` 自动走 B 的 `CallTool` 转发；但 B 源码 `McpServer.ToolBridge.cs` 会拒绝经 `CallTool` 转发 `InvokeObject`/`InvokeService(..., allowWrite:true)`（`DirectOnly` 工具亦不走 `CallTool`），且正向 `.scl` 覆盖后手动固定块号（`AutoNumber=false`）将重置并由网关提前告警（回滚走 XML 可原生保号）。
-- **审计**：每次调用写 `<交付包>/gateway/runtime/d.log`（或 `D_RUNTIME_DIR/d.log`），排查问题先看它。
+- **哈希链审计**：每次调用追加写入 `<交付包>/gateway/runtime/d.log`（或 `D_RUNTIME_DIR/d.log`），每行带 `prev_hash` / `entry_hash`（SHA-256 哈希链），可通过 `d_diag(mode:'audit')` 的 `chainIntegrity` 校验完整性。
 
 下面的 §1–§9 是 D 背后三套服务器的差异与裁决，D 已经把它们编码进路由和参数映射；
 只有当你用 `d_call` 绕过 D 的统一动词、或者要判断"这件事该落到哪台"时才需要读。
@@ -61,7 +62,7 @@ d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在�
 | 实现 | Python / PyInstaller | .NET 4.8 | .NET 10 宿主 + .NET 4.8 worker（双进程） |
 | 传输 | HTTP，固定 8000 | stdio 或 HTTP 8765 | stdio（NuGet `TiaMcpServer`） |
 | 支持版本 | **V15 – V21.1** | **V20 / V21** | **仅 V21** |
-| 工具数 | 47，全量 | 全量 238，默认 lite 65 + `FindTools` | **19**（只读模式 8） |
+| 工具数 | 47，全量 | 全量 238，默认 lite 65 + `FindTools` | **21**（只读模式 9，含 `patch_block_logic` 与写后 `readBack`） |
 | 粒度 | 一工具一动作 | 一工具一动作 + 反射取用 | **批量：单工具最多 50 个操作** |
 | 写安全 | 显式确认参数 | `dryRun` | **`bind_project` 绑定 + `expectedContentHash` 乐观锁 + `dryRun`** |
 | 失败语义 | 单次调用失败 | 逐元素收集，关键步抛错 | **首错即停，绝不回滚** |
@@ -170,21 +171,22 @@ A 原本强制、B 不强制、C 无立场。**按上游分开裁决**，不要�
 | 绑定 / 连接 | `connect_tia` / `disconnect_tia` | `Connect` / `AttachToOpenProject` | **`bind_project`**（`forceRebind` 切换） |
 | 工程树 | `get_plc_inventory` | `GetProjectTree`、`GetSoftwareTree` | `browse_project_tree`（游标分页 v3） |
 | 读块逻辑 | `export_program_blocks` | `DescribeBlockLogic` | `plc_read(get_block_content)` |
-| 写 LAD | `prepare_lad_block` → `write_lad_block`（`allow_overwrite:true`） | **`.s7dcl` 紧凑 DSL** + `.s7res` → `ImportFromDocuments(importOption:Override)`，语法见 `siemens-v20-ops` §4.4 | `plc_write(update_block_logic, format=xml)` |
-| 写 SCL | `write_program_blocks`（带 `allow_overwrite` / `cleanup_external_source`） | `DeletePlcExternalSource` → `ImportPlcExternalSource` → `GenerateBlocksFromExternalSource` → 清理 | `plc_write(update_block_logic, format=source)` |
+| 写 LAD | `prepare_lad_block` → `write_lad_block`（`allow_overwrite:true`） | **`.s7dcl` 紧凑 DSL** + `.s7res` → `ImportFromDocuments(importOption:Override)`，语法见 `siemens-v20-ops` §4.4 | `plc_write(update_block_logic / patch_block_logic, format=xml)` |
+| 写 SCL | `write_program_blocks`（带 `allow_overwrite` / `cleanup_external_source`） | `DeletePlcExternalSource` → `ImportPlcExternalSource` → `GenerateBlocksFromExternalSource` → 清理 | `plc_write(update_block_logic / patch_block_logic, format=source)` |
 | 变量表 | `import_plc_tag_tables` | `PlcBuildAndImport(kind=tagtable)` | `plc_write(create_tag/update_tag)` |
 | UDT | `import_udts` | `PlcBuildAndImport(kind=udt)` | `plc_write(update_type_content)` |
 | 编译 | `compile_plc` | `CompileAndDiagnosePlc` | `compile_check` |
 | 下载 | `download_to_plc`（V15–V20 `target_interface` 填 PLC IP；V21 填接口名） | `CheckDownloadReadiness` → `DownloadToPlc`（`targetIpAddress` 始终填 PLC IP） | ❌ 无（无 PLC 启停） |
 | 在线 | `go_online`、`compare_plc_to_online` | `GoOnline`、`CompareSoftwareToOnline` | ❌ 无 |
+| 监视表 | ❌ | `GetPlcWatchTables` / `CreatePlcWatchTable` / `ReadPlcWatchTableCurrentValuesReadOnly` / `MonitorWatchTableLiveS7` | ❌ |
 | 硬件 | `add_device_from_aml` | `AddDeviceWithFallback`、`SearchHardwareCatalog` | `network_read` / `network_write` |
 | 跨引用 | ❌ | `GetCrossReferences` | `read_cross_references`（独有细化） |
-| HMI | ❌ | `ApplyUnifiedHmiScreenDesignJson` | `hmi_read` / `hmi_write` |
+| HMI | ❌ | `ApplyUnifiedHmiScreenDesignJson` / `EnsureUnifiedHmi*` / `BuildClassicHmiMinimalPackage` / `CompileAndDiagnoseHmi`（共 59 个 HMI 工具） | `hmi_read` / `hmi_write` |
 | 整套工程 | ❌ 只能建空工程 | **`ScaffoldProject`** | ❌ |
 | 版本控制 | ❌ | `CreateVersionControlWorkspace` | `vci_read` / `vci_write` |
 | 保存 | `save_project` | `SaveProject` | `save_project` |
 
-B 上先 `FindTools('你要做的事')` 再断言做不到——可见列表只有 65 个，全量 238 个。
+B 上先 `FindTools('你要做的事')` 再断言做不到——可见列表只有 65 个，全量 238 个（含 59 个 HMI 工具与 8 个监视表工具，均可通过 `d_call` 透传）。
 C 上先 `bind_project` 再调任何读写——未绑定必失败。
 
 ## 8. 冲突裁决表

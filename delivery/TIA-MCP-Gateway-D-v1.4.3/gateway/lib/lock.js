@@ -9,9 +9,27 @@
  *  - 锁失去时通过 opts.onLockLost 回调通知调用方，不直接强绑外部全局变量。
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 const { GATEWAY_DIR, log: defaultLog, ensureDir } = require('./utils');
+
+function canonicalJson(val) {
+  if (val === null || val === undefined) return 'null';
+  if (typeof val !== 'object') return JSON.stringify(val);
+  if (Array.isArray(val)) {
+    return '[' + val.map((item) => (item === undefined ? 'null' : canonicalJson(item))).join(',') + ']';
+  }
+  const keys = Object.keys(val)
+    .filter((k) => val[k] !== undefined)
+    .sort();
+  return '{' + keys.map((k) => JSON.stringify(k) + ':' + canonicalJson(val[k])).join(',') + '}';
+}
+
+function computeAuditEntryHash(prevHash, payloadObj) {
+  const prev = String(prevHash || 'GENESIS');
+  return crypto.createHash('sha256').update(`${prev}\n${canonicalJson(payloadObj)}`, 'utf8').digest('hex');
+}
 
 const DEFAULT_LOCK_TTL_MS = 5 * 60 * 1000;
 const DEFAULT_LOCK_HEARTBEAT_MS = 30 * 1000;
@@ -79,6 +97,29 @@ function createLockManager(opts = {}) {
   const log = typeof opts.log === 'function' ? opts.log : defaultLog;
 
   let heartbeatTimer = null;
+  let lastAuditHash = null;
+
+  function seedLastAuditHash() {
+    try {
+      if (!fs.existsSync(LOG_PATH)) return 'GENESIS';
+      const raw = fs.readFileSync(LOG_PATH, 'utf8');
+      const lines = raw.split(/\r?\n/);
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const line = lines[i].trim();
+        if (!line) continue;
+        try {
+          const parsed = JSON.parse(line);
+          if (parsed && typeof parsed.entry_hash === 'string' && /^[a-f0-9]{64}$/i.test(parsed.entry_hash)) {
+            return parsed.entry_hash.toLowerCase();
+          }
+          return 'GENESIS';
+        } catch {
+          return 'GENESIS';
+        }
+      }
+    } catch {}
+    return 'GENESIS';
+  }
 
   const LOCK_READ_RETRIES = 3;
 
@@ -400,15 +441,31 @@ function createLockManager(opts = {}) {
   function audit(entry) {
     try {
       ensureDir(RUNTIME_DIR);
+      let rotated = false;
       try {
         const st = fs.statSync(LOG_PATH);
-        if (st.size > AUDIT_MAX_BYTES) fs.renameSync(LOG_PATH, LOG_PATH + '.1');
+        if (st.size > AUDIT_MAX_BYTES) {
+          fs.renameSync(LOG_PATH, LOG_PATH + '.1');
+          rotated = true;
+        }
       } catch {}
+      if (rotated) {
+        lastAuditHash = 'GENESIS';
+      } else if (lastAuditHash === null) {
+        lastAuditHash = seedLastAuditHash();
+      }
+      const cleanEntry = entry && typeof entry === 'object' && !Array.isArray(entry) ? { ...entry } : { detail: entry };
+      delete cleanEntry.prev_hash;
+      delete cleanEntry.entry_hash;
+      const basePayload = { ts: new Date().toISOString(), pid: process.pid, ...cleanEntry };
+      const prevHash = lastAuditHash || 'GENESIS';
+      const entryHash = computeAuditEntryHash(prevHash, basePayload);
       fs.appendFileSync(
         LOG_PATH,
-        JSON.stringify({ ts: new Date().toISOString(), pid: process.pid, ...entry }) + '\n',
+        JSON.stringify({ ...basePayload, prev_hash: prevHash, entry_hash: entryHash }) + '\n',
         'utf8'
       );
+      lastAuditHash = entryHash;
     } catch {}
   }
 
@@ -436,4 +493,8 @@ function createLockManager(opts = {}) {
   };
 }
 
-module.exports = { createLockManager };
+module.exports = {
+  createLockManager,
+  canonicalJson,
+  computeAuditEntryHash,
+};
