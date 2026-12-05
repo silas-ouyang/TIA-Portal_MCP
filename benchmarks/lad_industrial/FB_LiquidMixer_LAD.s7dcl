@@ -51,6 +51,7 @@ FUNCTION_BLOCK "FB_LiquidMixer_LAD"
     END_VAR
     VAR_TEMP
         tempMixRst : Bool;
+        tempDone45 : Bool;
     END_VAR
     { S7_Language := "LAD" }
     NETWORK
@@ -134,27 +135,34 @@ FUNCTION_BLOCK "FB_LiquidMixer_LAD"
             I_Contact( #pauseCmd )
             Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 45)
             Contact( #tonPostDrain.Q )
-            wire#wDone45
+            Coil( #tempDone45 )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #tempDone45 )
+            I_Contact( #statStopReq )
+            Gt{ SrcType := Int }(IN1 := #batchTarget, IN2 := 0)
+            Lt{ SrcType := Int }(IN1 := #statBatchCount, IN2 := #batchTarget)
+            Move{ Card := 1; DisableENO := TRUE }(IN := 10, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #tempDone45 )
+            I_Contact( #statStopReq )
+            Le{ SrcType := Int }(IN1 := #batchTarget, IN2 := 0)
+            Move{ Card := 1; DisableENO := TRUE }(IN := 10, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #tempDone45 )
             Contact( #statStopReq )
             wire#wStop
             Move{ Card := 1; DisableENO := TRUE }(IN := 0, OUT1 => #statStep)
         END_RUNG
-        RUNG wire#wDone45
+        RUNG wire#powerrail
+            Contact( #tempDone45 )
             Gt{ SrcType := Int }(IN1 := #batchTarget, IN2 := 0)
             Ge{ SrcType := Int }(IN1 := #statBatchCount, IN2 := #batchTarget)
         END_RUNG wire#wStop
         RUNG wire#wStop
             R_Coil( #statStopReq )
-        END_RUNG
-        RUNG wire#wDone45
-            I_Contact( #statStopReq )
-            Lt{ SrcType := Int }(IN1 := #statBatchCount, IN2 := #batchTarget)
-            Move{ Card := 1; DisableENO := TRUE }(IN := 10, OUT1 => #statStep)
-        END_RUNG
-        RUNG wire#wDone45
-            I_Contact( #statStopReq )
-            Le{ SrcType := Int }(IN1 := #batchTarget, IN2 := 0)
-            Move{ Card := 1; DisableENO := TRUE }(IN := 10, OUT1 => #statStep)
         END_RUNG
     END_NETWORK
     { S7_Language := "LAD" }
@@ -279,6 +287,7 @@ FUNCTION_BLOCK "FB_LiquidMixer_LAD"
             Contact( #autoMode )
             I_Contact( #pauseCmd )
             Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 10)
+            I_Contact( #levelHigh )
             wire#wVa
             Coil( #valveA )
         END_RUNG
@@ -291,6 +300,7 @@ FUNCTION_BLOCK "FB_LiquidMixer_LAD"
             Contact( #autoMode )
             I_Contact( #pauseCmd )
             Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 20)
+            I_Contact( #levelHigh )
             wire#wVb
             Coil( #valveB )
         END_RUNG

@@ -1137,6 +1137,144 @@
           }
         }
       ]
+    },
+    {
+      "caseId": "TC08_AUTO_FILL_OVERFLOW_INTERLOCK_MED_SENSOR_FAIL",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "valveA": true,
+            "valveB": false,
+            "running": true
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": false,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "valveA": false,
+            "valveB": false
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20,
+            "valveA": false,
+            "valveB": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30,
+            "valveB": false,
+            "mixerMotor": true
+          }
+        }
+      ]
     }
   ]
 }

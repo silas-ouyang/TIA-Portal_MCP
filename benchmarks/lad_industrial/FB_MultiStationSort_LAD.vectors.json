@@ -970,6 +970,143 @@
           }
         }
       ]
+    },
+    {
+      "caseId": "TC08_DUAL_LIMIT_STUCK_RESET_BLOCKED",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": true,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 4,
+            "conveyorRun": false,
+            "pushACmd": false
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": true,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 4,
+            "conveyorRun": false,
+            "pushACmd": false
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": true,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 4
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": false,
+            "faultCode": 0
+          }
+        }
+      ]
     }
   ]
 }

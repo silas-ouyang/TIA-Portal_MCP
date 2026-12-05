@@ -1,6 +1,8 @@
 {
   "name": "FB_MultiStationSort_LAD",
   "kind": "FB",
+  "title": "多工位输送分拣顺控功能块（LAD）",
+  "comment": "实现双高度测高分选、双工位气缸限位检测、防闪烁故障复位及分通道计数",
   "interface": {
     "input": {
       "autoMode": "Bool",
@@ -80,13 +82,46 @@
     },
     "temp": {
       "tempTotal": "Int",
-      "tempDoneCycle": "Bool"
+      "tempDoneCycle": "Bool",
+      "tempDualLimConflict": "Bool"
     }
   },
   "networks": [
     {
+      "title": "故障检测与故障代码锁存",
+      "comment": "检测急停、气压不足、过载、A/B气缸双限位同时触发冲突及气缸超时",
       "rungs": [
         {
+          "steps": [
+            {
+              "contact": "#pushAExtLim"
+            },
+            {
+              "contact": "#pushARetLim"
+            },
+            {
+              "wire": "wDualLim"
+            },
+            {
+              "coil": "#tempDualLimConflict"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": "wDualLim",
+          "steps": [
+            {
+              "contact": "#pushBExtLim"
+            },
+            {
+              "contact": "#pushBRetLim"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
           "steps": [
             {
               "nc_contact": "#eStopNC"
@@ -170,28 +205,13 @@
           "end": null,
           "steps": [
             {
-              "contact": "#pushAExtLim"
-            },
-            {
-              "contact": "#pushARetLim"
+              "contact": "#tempDualLimConflict"
             },
             {
               "wire": "w4"
             },
             {
               "set_coil": "#statFault"
-            }
-          ]
-        },
-        {
-          "start": "powerrail",
-          "end": "w4",
-          "steps": [
-            {
-              "contact": "#pushBExtLim"
-            },
-            {
-              "contact": "#pushBRetLim"
             }
           ]
         },
@@ -237,6 +257,8 @@
       ]
     },
     {
+      "title": "安全故障复位与双限位防闪烁门控",
+      "comment": "串联 I_Contact(#tempDualLimConflict) 防止气缸限位卡死时复位闪烁抖动",
       "rungs": [
         {
           "steps": [
@@ -251,6 +273,9 @@
             },
             {
               "contact": "#conveyorOverloadNC"
+            },
+            {
+              "nc_contact": "#tempDualLimConflict"
             },
             {
               "nc_contact": "#startCmd"
@@ -278,6 +303,7 @@
       ]
     },
     {
+      "title": "手动或故障时顺控步归零",
       "rungs": [
         {
           "steps": [
@@ -316,6 +342,7 @@
       ]
     },
     {
+      "title": "周期末停止请求锁存",
       "rungs": [
         {
           "steps": [
@@ -344,6 +371,7 @@
       ]
     },
     {
+      "title": "气缸退回原位计数（PBox 沿检测）",
       "rungs": [
         {
           "steps": [
@@ -468,6 +496,7 @@
       ]
     },
     {
+      "title": "批次总数判断与步序回环/停机切换",
       "rungs": [
         {
           "steps": [
@@ -585,6 +614,7 @@
       ]
     },
     {
+      "title": "逆序主顺控步转移（A/B分拣通道）",
       "rungs": [
         {
           "steps": [
@@ -776,6 +806,7 @@
       ]
     },
     {
+      "title": "气缸伸出/退回卡阻超时监视定时器",
       "rungs": [
         {
           "steps": [
@@ -855,6 +886,7 @@
       ]
     },
     {
+      "title": "分拣计数清零与满批输出",
       "rungs": [
         {
           "steps": [
@@ -926,6 +958,7 @@
       ]
     },
     {
+      "title": "输送带与推杆气缸安全输出控制",
       "rungs": [
         {
           "steps": [
@@ -1103,6 +1136,7 @@
       ]
     },
     {
+      "title": "运行状态与分通道计数输出映射",
       "rungs": [
         {
           "steps": [

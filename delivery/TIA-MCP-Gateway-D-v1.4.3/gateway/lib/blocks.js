@@ -32,7 +32,14 @@ const {
   computeFilesHash,
 } = require('./utils');
 const { attachUserAction } = require('./user_actions');
-const { renderLadBlock, validateLadSpec, validateS7dclSource, renderLadAsciiPreview } = require('./lad_builder');
+const {
+  renderLadBlock,
+  validateLadSpec,
+  validateS7dclSource,
+  renderLadAsciiPreview,
+  injectSimaticMlMultilingualTexts,
+  extractSimaticMlMultilingualTexts,
+} = require('./lad_builder');
 const {
   verifyExportedFiles,
   isOutcomeUnknownError,
@@ -2133,6 +2140,115 @@ function createBlockHandlers(ctx) {
     return { allowed: true, warnings };
   }
 
+  async function injectV20LadTitlesViaXml({
+    up,
+    softwarePath,
+    block,
+    safeBlock,
+    group,
+    spec,
+    alreadyCompiled,
+    recordStep,
+  }) {
+    const expDir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_${safeBlock}_v20titles_exp`));
+    const blockPath = group ? `${group}/${block}` : block;
+    const expArgs = { softwarePath, blockPath, exportPath: expDir, preservePath: false };
+
+    let compiledNow = Boolean(alreadyCompiled);
+    let expRes = await invokeTool(up, 'ExportBlock', expArgs, 600000);
+    recordStep('title_export', 'ExportBlock', expArgs, expRes.ok, false, expRes.text);
+
+    if (!expRes.ok && !compiledNow) {
+      const cmpArgs = { softwarePath };
+      const cmpRes = await invokeTool(up, 'CompileAndDiagnosePlc', cmpArgs, 900000);
+      const cmpDiag = checkSclCompileDiagnostics(cmpRes.res || cmpRes.text, block, group || '');
+      recordStep('title_precompile', 'CompileAndDiagnosePlc', cmpArgs, !cmpDiag.hasTargetErrors, false, cmpRes.text);
+      compiledNow = true;
+      if (!cmpDiag.hasTargetErrors) {
+        expRes = await invokeTool(up, 'ExportBlock', expArgs, 600000);
+        recordStep('title_export_retry', 'ExportBlock', expArgs, expRes.ok, false, expRes.text);
+      }
+    }
+
+    if (!expRes.ok) {
+      return {
+        attempted: true,
+        ok: false,
+        phase: 'title_export',
+        error: `ExportBlock 导出待注入 XML 失败：${expRes.text.slice(0, 600)}`,
+      };
+    }
+
+    let xmlPath = path.join(expDir, `${block}.xml`);
+    if (!fs.existsSync(xmlPath)) {
+      const xmls = fs.readdirSync(expDir).filter((f) => /\.xml$/i.test(f));
+      if (xmls.length > 0) xmlPath = path.join(expDir, xmls[0]);
+    }
+    if (!fs.existsSync(xmlPath)) {
+      return {
+        attempted: true,
+        ok: false,
+        phase: 'title_export',
+        error: `ExportBlock 未在 ${expDir} 生成 .xml 文件`,
+      };
+    }
+
+    const rawXml = fs.readFileSync(xmlPath, 'utf8');
+    const injected = injectSimaticMlMultilingualTexts(rawXml, spec);
+    if (!injected.ok) {
+      return {
+        attempted: true,
+        ok: false,
+        phase: 'title_inject',
+        error: injected.error || 'SimaticML MultilingualText 注入失败',
+      };
+    }
+
+    const patchDir = ensureDir(path.join(INBOX_DIR, `${stamp()}_${safeBlock}_v20titles`));
+    const patchedXmlPath = path.join(patchDir, `${safeBlock}.xml`);
+    writeBlockFile(patchedXmlPath, injected.xml.replace(/^\uFEFF+/, ''), 'xml');
+
+    const impArgs = { softwarePath, groupPath: group, importPath: patchedXmlPath };
+    const impRes = await invokeTool(up, 'ImportBlock', impArgs, 600000);
+    recordStep('title_import', 'ImportBlock', impArgs, impRes.ok, false, impRes.text);
+    if (!impRes.ok) {
+      return {
+        attempted: true,
+        ok: false,
+        phase: 'title_import',
+        error: `ImportBlock 回导中文标题 XML 失败：${impRes.text.slice(0, 600)}`,
+        xmlPath: patchedXmlPath,
+      };
+    }
+
+    if (compiledNow) {
+      const postCmpArgs = { softwarePath };
+      const postCmp = await invokeTool(up, 'CompileAndDiagnosePlc', postCmpArgs, 900000);
+      const postDiag = checkSclCompileDiagnostics(postCmp.res || postCmp.text, block, group || '');
+      recordStep('title_postcompile', 'CompileAndDiagnosePlc', postCmpArgs, !postDiag.hasTargetErrors, false, postCmp.text);
+      if (postDiag.hasTargetErrors) {
+        return {
+          attempted: true,
+          ok: false,
+          phase: 'title_postcompile',
+          error: `回导中文标题 XML 后编译报错：${postDiag.targetErrors.slice(0, 3).join(' | ')}`,
+          compileDiagnostics: postDiag,
+          xmlPath: patchedXmlPath,
+        };
+      }
+    }
+
+    return {
+      attempted: true,
+      ok: true,
+      cultures: injected.cultures,
+      blockTitleInjected: injected.blockTitleInjected,
+      blockCommentInjected: injected.blockCommentInjected,
+      networksInjected: injected.networksInjected,
+      xmlPath: patchedXmlPath,
+    };
+  }
+
   async function executeDocWriteTransaction({
     up,
     softwarePath,
@@ -2145,6 +2261,7 @@ function createBlockHandlers(ctx) {
     overwrite,
     onCompileError,
     warnings,
+    v20TitleSpec,
   }) {
     const steps = [];
     let phase = 'preflight';
@@ -2269,6 +2386,43 @@ function createBlockHandlers(ctx) {
         });
       }
 
+      let v20TitleInjection = null;
+      if (v20TitleSpec) {
+        phase = 'title_injected';
+        ensureLockOwnership();
+        v20TitleInjection = await injectV20LadTitlesViaXml({
+          up,
+          softwarePath,
+          block,
+          safeBlock,
+          group,
+          spec: v20TitleSpec,
+          alreadyCompiled: true,
+          recordStep,
+        });
+        if (!v20TitleInjection.ok) {
+          failedStep = v20TitleInjection.phase || 'title_injected';
+          failureReason = v20TitleInjection.error || 'V20 中文网络标题 XML 注入失败';
+          if (onCompileError === 'keep') {
+            rollback = { ...rollback, needed: false, attempted: false, state: 'skipped_on_compile_error_keep' };
+          } else {
+            rollback = await performRollback({ up, softwarePath, block, preflight, backup, failedStep, steps, recordStep });
+          }
+          return failJson(failureReason, {
+            executed: false,
+            phase,
+            failedStep,
+            preflight,
+            backup,
+            rollback,
+            v20TitleInjection,
+            compileDiagnostics: v20TitleInjection.compileDiagnostics || compileDiagnostics,
+            warnings,
+            steps,
+          });
+        }
+      }
+
       const pending = readPendingRecovery();
       if (
         pending &&
@@ -2288,6 +2442,7 @@ function createBlockHandlers(ctx) {
         backup,
         rollback,
         compileDiagnostics,
+        ...(v20TitleInjection ? { v20TitleInjection } : {}),
         warnings,
         steps,
       });
@@ -2699,7 +2854,14 @@ function createBlockHandlers(ctx) {
 
       if (active === 'b') {
         const softwarePath = args.plc || 'PLC';
-        const ladWarnings = [...(renderedLad.warnings || [])];
+        const wantV20TitleInject =
+          renderedLad.dialect === 'v20' &&
+          Boolean(renderedLad.hasMultilingualMeta) &&
+          args.inject_v20_titles !== false &&
+          args.injectV20Titles !== false;
+        const ladWarnings = (renderedLad.warnings || []).filter(
+          (w) => !(wantV20TitleInject && /不兼容 V21 YAML \.s7res 多语言标题/.test(w))
+        );
         if (overwrite) {
           const prot = await checkProtectedBlockB({
             up,
@@ -2728,6 +2890,31 @@ function createBlockHandlers(ctx) {
         const written = writeBlockFile(s7dclPath, renderedLad.s7dcl, 's7dcl');
         const resFile = writeBlockFile(s7resPath, args.res_content || renderedLad.resContent, 's7dcl');
         const wantTransactional = args.transactional === true || args.on_compile_error !== undefined || args.onCompileError !== undefined;
+        const v20TitlePlanSteps = wantV20TitleInject
+          ? [
+              {
+                server: 'b',
+                tool: 'ExportBlock',
+                arguments: { softwarePath, blockPath: group ? `${group}/${block}` : block, exportPath: `<OUTBOX_DIR>/${stamp()}_${safeBlock}_v20titles_exp`, preservePath: false },
+                note: '导出 SimaticML XML 并注入中文块/网络 MultilingualText 标题与注释',
+              },
+              {
+                server: 'b',
+                tool: 'ImportBlock',
+                arguments: { softwarePath, groupPath: group, importPath: `<INBOX_DIR>/${stamp()}_${safeBlock}_v20titles/${safeBlock}.xml` },
+              },
+            ]
+          : [];
+        const v20TitlePlanMeta = wantV20TitleInject
+          ? {
+              planned: true,
+              blockTitle: Boolean(renderedLad.multilingualMeta && renderedLad.multilingualMeta.blockTitle),
+              blockComment: Boolean(renderedLad.multilingualMeta && renderedLad.multilingualMeta.blockComment),
+              networksWithMeta: (renderedLad.multilingualMeta && renderedLad.multilingualMeta.networks
+                ? renderedLad.multilingualMeta.networks.filter((n) => n.title || n.comment).length
+                : 0),
+            }
+          : null;
 
         if (wantTransactional) {
           const isConfirm = args.confirm === true;
@@ -2777,7 +2964,9 @@ function createBlockHandlers(ctx) {
                   importOption: overwrite ? 'Override' : 'None',
                 },
               },
-              { server: 'b', tool: 'CompileAndDiagnosePlc', arguments: { softwarePath } }
+              { server: 'b', tool: 'CompileAndDiagnosePlc', arguments: { softwarePath } },
+              ...v20TitlePlanSteps,
+              ...(wantV20TitleInject ? [{ server: 'b', tool: 'CompileAndDiagnosePlc', arguments: { softwarePath } }] : [])
             );
             return ok({
               prepared: written,
@@ -2788,6 +2977,7 @@ function createBlockHandlers(ctx) {
               transactional: true,
               preflight,
               backup: { status: backupPolicy.status, reason: backupPolicy.reason },
+              ...(v20TitlePlanMeta ? { v20TitleInjection: v20TitlePlanMeta } : {}),
               ...(ladWarnings.length ? { warnings: ladWarnings } : {}),
               plan: txPlan,
               note: '这是事务模式 lad-spec 写入计划（含 XML 备份 + 编译门 + 失败自动回滚）。确认后带 confirm:true 重放。',
@@ -2806,6 +2996,7 @@ function createBlockHandlers(ctx) {
             overwrite,
             onCompileError,
             warnings: ladWarnings,
+            v20TitleSpec: wantV20TitleInject ? spec : null,
           });
           return finalizeWriteResult(txRes, { submittedComparableText: renderedLad.s7dcl });
         }
@@ -2822,6 +3013,7 @@ function createBlockHandlers(ctx) {
               importOption: overwrite ? 'Override' : 'None',
             },
           },
+          ...v20TitlePlanSteps,
         ];
         if (args.confirm !== true) {
           return ok({
@@ -2830,13 +3022,60 @@ function createBlockHandlers(ctx) {
             dialect: renderedLad.dialect,
             renderedS7dcl: renderedLad.s7dcl,
             written_source_hash: writtenSourceHash,
+            ...(v20TitlePlanMeta ? { v20TitleInjection: v20TitlePlanMeta } : {}),
             ...(ladWarnings.length ? { warnings: ladWarnings } : {}),
             plan,
-            note: '这是 lad-spec 编译为 .s7dcl 的写入计划，已通过静态防崩校验并生成配对 .s7res。确认后带 confirm:true 重放。',
+            note: wantV20TitleInject
+              ? '这是 V20 lad-spec 写入计划（.s7dcl 导入 -> SimaticML XML 注入中文标题/注释 -> ImportBlock 回导）。确认后带 confirm:true 重放。'
+              : '这是 lad-spec 编译为 .s7dcl 的写入计划，已通过静态防崩校验并生成配对 .s7res。确认后带 confirm:true 重放。',
           });
         }
-        const res = await runPlan(plan);
-        return finalizeWriteResult(res, { submittedComparableText: renderedLad.s7dcl });
+        const impOnlyRes = await runPlan([plan[0]]);
+        if (!impOnlyRes || impOnlyRes.isError) {
+          return impOnlyRes;
+        }
+        if (wantV20TitleInject) {
+          const impBody = parseLoose(textOf(impOnlyRes)) || {};
+          const titleSteps = [];
+          const recordTitleStep = (stepPhase, tool, toolArgs, isOk, ignored, output) => {
+            titleSteps.push({
+              server: 'b',
+              phase: stepPhase,
+              tool,
+              arguments: toolArgs,
+              ok: isOk,
+              ignored: !!ignored,
+              output: String(output || '').slice(0, 4000),
+            });
+            audit({ event: 'write', phase: stepPhase, server: 'b', tool, ok: isOk, ignored: !!ignored });
+          };
+          const titleRes = await injectV20LadTitlesViaXml({
+            up,
+            softwarePath,
+            block,
+            safeBlock,
+            group,
+            spec,
+            alreadyCompiled: false,
+            recordStep: recordTitleStep,
+          });
+          if (!titleRes.ok) {
+            return failJson(titleRes.error || 'V20 中文网络标题 XML 注入失败', {
+              executed: false,
+              phase: titleRes.phase || 'title_inject',
+              v20TitleInjection: titleRes,
+              results: impBody.results || [],
+              titleSteps,
+            });
+          }
+          const combined = ok({
+            ...impBody,
+            v20TitleInjection: titleRes,
+            titleSteps,
+          });
+          return finalizeWriteResult(combined, { submittedComparableText: renderedLad.s7dcl });
+        }
+        return finalizeWriteResult(impOnlyRes, { submittedComparableText: renderedLad.s7dcl });
       }
 
       return fail('C 仅支持 XML 格式（plc_write），不支持 lad-spec，请用 d_call 或切到 a / b。');
@@ -3341,4 +3580,6 @@ module.exports = {
   validateLadSpec,
   validateS7dclSource,
   renderLadAsciiPreview,
+  injectSimaticMlMultilingualTexts,
+  extractSimaticMlMultilingualTexts,
 };

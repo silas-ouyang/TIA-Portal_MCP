@@ -21,9 +21,7 @@ const DELIVERY_TIA_MCP_EXE = path.join(
   'v20',
   'TiaMcpServer.exe'
 );
-const DEFAULT_TIA_MCP_EXE = fs.existsSync(CUSTOM_PLCSIM_TIA_MCP_EXE)
-  ? CUSTOM_PLCSIM_TIA_MCP_EXE
-  : DELIVERY_TIA_MCP_EXE;
+const DEFAULT_TIA_MCP_EXE = DELIVERY_TIA_MCP_EXE;
 const DEFAULT_PLCSIM_BRIDGE_EXE = path.join(
   REPO_ROOT,
   'plcsim-adv-bridge',

@@ -2228,6 +2228,146 @@ function makeGatewayClient(tag, extraEnv) {
 
       return 'lad_builder V20/V21, protections, rollback & preview_lad verified';
     });
+
+    await runTest('V20 SimaticML MultilingualText 注入/回读与 d_write_block(lad-spec) 中文网络标题闭环', async () => {
+      const sampleXml = [
+        '\uFEFF<?xml version="1.0" encoding="utf-8"?>',
+        '<Document>',
+        '  <Engineering version="V20" />',
+        '  <SW.Blocks.FB ID="0">',
+        '    <AttributeList><Name>FB_Demo</Name><ProgrammingLanguage>LAD</ProgrammingLanguage></AttributeList>',
+        '    <ObjectList>',
+        '      <MultilingualText ID="1" CompositionName="Comment">',
+        '        <ObjectList><MultilingualTextItem ID="2" CompositionName="Items"><AttributeList><Culture>zh-CN</Culture><Text /></AttributeList></MultilingualTextItem></ObjectList>',
+        '      </MultilingualText>',
+        '      <SW.Blocks.CompileUnit ID="3" CompositionName="CompileUnits">',
+        '        <AttributeList><NetworkSource><FlgNet /></NetworkSource><ProgrammingLanguage>LAD</ProgrammingLanguage></AttributeList>',
+        '        <ObjectList>',
+        '          <MultilingualText ID="4" CompositionName="Comment"><ObjectList><MultilingualTextItem ID="5" CompositionName="Items"><AttributeList><Culture>zh-CN</Culture><Text /></AttributeList></MultilingualTextItem></ObjectList></MultilingualText>',
+        '          <MultilingualText ID="6" CompositionName="Title"><ObjectList><MultilingualTextItem ID="7" CompositionName="Items"><AttributeList><Culture>zh-CN</Culture><Text /></AttributeList></MultilingualTextItem></ObjectList></MultilingualText>',
+        '        </ObjectList>',
+        '      </SW.Blocks.CompileUnit>',
+        '      <SW.Blocks.CompileUnit ID="8" CompositionName="CompileUnits">',
+        '        <AttributeList><NetworkSource><FlgNet /></NetworkSource><ProgrammingLanguage>LAD</ProgrammingLanguage></AttributeList>',
+        '        <ObjectList />',
+        '      </SW.Blocks.CompileUnit>',
+        '      <MultilingualText ID="1A" CompositionName="Title">',
+        '        <ObjectList><MultilingualTextItem ID="1B" CompositionName="Items"><AttributeList><Culture>zh-CN</Culture><Text>Old</Text></AttributeList></MultilingualTextItem></ObjectList>',
+        '      </MultilingualText>',
+        '    </ObjectList>',
+        '  </SW.Blocks.FB>',
+        '</Document>',
+      ].join('\n');
+
+      const spec = {
+        name: 'FB_Demo',
+        kind: 'FB',
+        title: '反应釜主控制块 & <安全>',
+        comment: '块级中文说明',
+        networks: [
+          { title: '网络1：起保停 & 联锁', comment: '包含急停 <NC> 保护', rungs: [{ steps: [{ contact: '#a' }, { coil: '#b' }] }] },
+          { title: '网络2：缺省ObjectList插入', rungs: [{ steps: [{ contact: '#b' }, { coil: '#c' }] }] },
+        ],
+      };
+
+      const inj = g.injectSimaticMlMultilingualTexts(sampleXml, spec);
+      assert.strictEqual(inj.ok, true);
+      assert.strictEqual(inj.blockTitleInjected, true);
+      assert.strictEqual(inj.blockCommentInjected, true);
+      assert.strictEqual(inj.networksInjected, 2);
+      assert.deepStrictEqual(inj.cultures, ['zh-CN']);
+
+      // Verify all IDs in injected XML are globally unique uppercase hex
+      const ids = [...inj.xml.matchAll(/\bID="([0-9A-Fa-f]+)"/g)].map((m) => m[1].toUpperCase());
+      assert.strictEqual(new Set(ids).size, ids.length, 'SimaticML IDs must be unique');
+
+      // Verify XML entity escaping & round-trip extraction
+      assert(inj.xml.includes('&amp;') && inj.xml.includes('&lt;安全&gt;') && inj.xml.includes('&lt;NC&gt;'));
+      const parsed = g.extractSimaticMlMultilingualTexts(inj.xml);
+      assert.strictEqual(parsed.title['zh-CN'], '反应釜主控制块 & <安全>');
+      assert.strictEqual(parsed.comment['zh-CN'], '块级中文说明');
+      assert.strictEqual(parsed.networks.length, 2);
+      assert.strictEqual(parsed.networks[0].title['zh-CN'], '网络1：起保停 & 联锁');
+      assert.strictEqual(parsed.networks[0].comment['zh-CN'], '包含急停 <NC> 保护');
+      assert.strictEqual(parsed.networks[1].title['zh-CN'], '网络2：缺省ObjectList插入');
+
+      // Verify CompileUnit count mismatch fails closed
+      const badMismatch = g.injectSimaticMlMultilingualTexts(sampleXml, { ...spec, networks: [spec.networks[0]] });
+      assert.strictEqual(badMismatch.ok, false);
+
+      // Verify d_write_block(lad-spec) dry-run plan, opt-out, and transactional confirm execution
+      const rt = path.join(workDir, 'v20-title-rt');
+      let importedXml = '';
+      const callSeq = [];
+      const mockB = {
+        name: 'b',
+        ready: true,
+        hasTool: () => true,
+        callTool: async (t, a) => {
+          callSeq.push(t);
+          if (t === 'GetBlocksWithHierarchy') {
+            return { content: [{ type: 'text', text: JSON.stringify({ root: { blocks: [], groups: [] } }) }] };
+          }
+          if (t === 'ExportBlock') {
+            fs.mkdirSync(a.exportPath, { recursive: true });
+            fs.writeFileSync(path.join(a.exportPath, 'FB_Demo.xml'), sampleXml, 'utf8');
+            return { content: [{ type: 'text', text: 'exported' }] };
+          }
+          if (t === 'ImportBlock') {
+            importedXml = fs.readFileSync(a.importPath, 'utf8');
+            return { content: [{ type: 'text', text: 'imported' }] };
+          }
+          if (t === 'CompileAndDiagnosePlc') {
+            return { content: [{ type: 'text', text: JSON.stringify({ state: 'Success', errorCount: 0, errors: [] }) }] };
+          }
+          return { content: [{ type: 'text', text: '{"ok":true}' }] };
+        },
+      };
+      const bh = createBlockHandlers({
+        getActive: () => 'b',
+        upstreams: new Map([['b', mockB]]),
+        ensureUpstream: async () => mockB,
+        callAnyTool: (u, t, a) => u.callTool(t, a),
+        ensureLockOwnership: () => {},
+        audit: () => {},
+        INBOX_DIR: path.join(rt, 'inbox'),
+        OUTBOX_DIR: path.join(rt, 'outbox'),
+        RUNTIME_DIR: rt,
+      });
+
+      const specInput = JSON.stringify({
+        name: 'FB_Demo',
+        kind: 'FB',
+        title: '反应釜主控制块',
+        interface: { input: { a: 'Bool' }, output: { b: 'Bool', c: 'Bool' } },
+        networks: [
+          { title: '网络1：起保停', comment: '中文注释1', rungs: [{ steps: [{ contact: '#a' }, { coil: '#b' }] }] },
+          { title: '网络2：输出', rungs: [{ steps: [{ contact: '#b' }, { coil: '#c' }] }] },
+        ],
+      });
+
+      const dryWithTitles = parseRes(await bh.handleWriteBlock({ block: 'FB_Demo', format: 'lad-spec', content: specInput }));
+      assert.strictEqual(dryWithTitles.v20TitleInjection.planned, true);
+      assert.strictEqual(dryWithTitles.v20TitleInjection.networksWithMeta, 2);
+      assert.deepStrictEqual(dryWithTitles.plan.map((p) => p.tool), ['ImportFromDocuments', 'ExportBlock', 'ImportBlock']);
+
+      const dryOptOut = parseRes(await bh.handleWriteBlock({ block: 'FB_Demo', format: 'lad-spec', inject_v20_titles: false, content: specInput }));
+      assert.strictEqual(dryOptOut.v20TitleInjection, undefined);
+      assert.deepStrictEqual(dryOptOut.plan.map((p) => p.tool), ['ImportFromDocuments']);
+
+      const execTx = parseRes(await bh.handleWriteBlock({ block: 'FB_Demo', format: 'lad-spec', transactional: true, confirm: true, content: specInput }));
+      assert.strictEqual(execTx.executed, true);
+      assert.strictEqual(execTx.v20TitleInjection.ok, true);
+      assert.strictEqual(execTx.v20TitleInjection.networksInjected, 2);
+      assert(callSeq.includes('ExportBlock') && callSeq.includes('ImportBlock'));
+      const parsedImported = g.extractSimaticMlMultilingualTexts(importedXml);
+      assert.strictEqual(parsedImported.title['zh-CN'], '反应釜主控制块');
+      assert.strictEqual(parsedImported.networks[0].title['zh-CN'], '网络1：起保停');
+      assert.strictEqual(parsedImported.networks[0].comment['zh-CN'], '中文注释1');
+      assert.strictEqual(parsedImported.networks[1].title['zh-CN'], '网络2：输出');
+
+      return 'V20 SimaticML MultilingualText injection & round-trip verified';
+    });
   } finally {
     for (const fn of cleanupHooks) {
       try {

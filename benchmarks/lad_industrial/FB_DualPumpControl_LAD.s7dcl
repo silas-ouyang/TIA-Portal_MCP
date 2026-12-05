@@ -52,21 +52,17 @@ FUNCTION_BLOCK "FB_DualPumpControl_LAD"
             Scale_X{ SrcType := Real; DestType := Real; DisableENO := TRUE }(MIN := 0.0, VALUE := #tempNorm, MAX := 10.0, OUT => #tempPress)
         END_RUNG
         RUNG wire#powerrail
-            Lt{ SrcType := Int }(IN1 := #rawPressure, IN2 := 0)
+            Lt{ SrcType := Real }(IN1 := #tempPress, IN2 := 0.0)
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0.0, OUT1 => #tempPress)
+        END_RUNG
+        RUNG wire#powerrail
+            Lt{ SrcType := Int }(IN1 := #rawPressure, IN2 := -4864)
             wire#wBadAi
             S_Coil( #statSensorFault )
         END_RUNG
         RUNG wire#powerrail
             Gt{ SrcType := Int }(IN1 := #rawPressure, IN2 := 30000)
         END_RUNG wire#wBadAi
-        RUNG wire#powerrail
-            I_Contact( #statSensorFault )
-            Move{ Card := 1; DisableENO := TRUE }(IN := #tempPress, OUT1 => #pressureBar)
-        END_RUNG
-        RUNG wire#powerrail
-            Contact( #statSensorFault )
-            Move{ Card := 1; DisableENO := TRUE }(IN := 0.0, OUT1 => #pressureBar)
-        END_RUNG
     END_NETWORK
     { S7_Language := "LAD" }
     NETWORK
@@ -109,6 +105,14 @@ FUNCTION_BLOCK "FB_DualPumpControl_LAD"
         RUNG wire#wF4
             Move{ Card := 1; DisableENO := TRUE }(IN := 4, OUT1 => #statFaultCode)
         END_RUNG
+        RUNG wire#powerrail
+            Ge{ SrcType := Real }(IN1 := #lowPressBar, IN2 := #highPressBar)
+            wire#wF5
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#wF5
+            Move{ Card := 1; DisableENO := TRUE }(IN := 5, OUT1 => #statFaultCode)
+        END_RUNG
     END_NETWORK
     { S7_Language := "LAD" }
     NETWORK
@@ -116,8 +120,9 @@ FUNCTION_BLOCK "FB_DualPumpControl_LAD"
             Contact( #faultReset )
             Contact( #eStopNC )
             Contact( #waterLevelOk )
-            Ge{ SrcType := Int }(IN1 := #rawPressure, IN2 := 0)
+            Ge{ SrcType := Int }(IN1 := #rawPressure, IN2 := -4864)
             Le{ SrcType := Int }(IN1 := #rawPressure, IN2 := 30000)
+            Lt{ SrcType := Real }(IN1 := #lowPressBar, IN2 := #highPressBar)
             wire#wRstSafe
             Contact( #pump1OverloadNC )
             wire#wPumpOk
@@ -256,6 +261,14 @@ FUNCTION_BLOCK "FB_DualPumpControl_LAD"
     END_NETWORK
     { S7_Language := "LAD" }
     NETWORK
+        RUNG wire#powerrail
+            I_Contact( #statSensorFault )
+            Move{ Card := 1; DisableENO := TRUE }(IN := #tempPress, OUT1 => #pressureBar)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statSensorFault )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0.0, OUT1 => #pressureBar)
+        END_RUNG
         RUNG wire#powerrail
             Contact( #statAutoRun )
             I_Contact( #statFault )

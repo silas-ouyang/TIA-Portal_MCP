@@ -77,6 +77,8 @@ const {
   validateLadSpec,
   validateS7dclSource,
   renderLadAsciiPreview,
+  injectSimaticMlMultilingualTexts,
+  extractSimaticMlMultilingualTexts,
 } = require('./lib/blocks');
 const {
   createDiagHandler,
@@ -436,6 +438,10 @@ function buildTools(cfg = config, opts = {}) {
           transactional: {
             type: 'boolean',
             description: 'B 侧 .s7dcl / lad-spec 是否开启与 .scl 同款的“删前 XML 备份 + CompileAndDiagnosePlc 编译门 + 失败自动回滚”事务模式（默认 false）',
+          },
+          inject_v20_titles: {
+            type: 'boolean',
+            description: 'V20 lad-spec 含中文标题/注释时是否自动执行 .s7dcl 导入 -> SimaticML XML 注入 MultilingualText -> ImportBlock 回导（默认 true）',
           },
           confirm: { type: 'boolean', description: '必须显式 true 才真正写入' },
         },
@@ -1269,6 +1275,8 @@ if (require.main === module) {
     validateLadSpec,
     validateS7dclSource,
     renderLadAsciiPreview,
+    injectSimaticMlMultilingualTexts,
+    extractSimaticMlMultilingualTexts,
     probeLocalTia,
     resolveAutoVersion,
     routeCandidates,

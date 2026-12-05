@@ -1,6 +1,8 @@
 {
   "name": "FB_LiquidMixer_LAD",
   "kind": "FB",
+  "title": "反应釜配料混料顺控功能块（LAD）",
+  "comment": "实现多步自动配料、防溢流联锁、断点续行搅拌与安全故障锁存复位",
   "interface": {
     "input": {
       "autoMode": "Bool",
@@ -70,11 +72,14 @@
       "tonPostDrain": "TON_TIME"
     },
     "temp": {
-      "tempMixRst": "Bool"
+      "tempMixRst": "Bool",
+      "tempDone45": "Bool"
     }
   },
   "networks": [
     {
+      "title": "故障锁存与故障代码记录",
+      "comment": "急停、搅拌电机过载、超温及进料超时故障锁存",
       "rungs": [
         {
           "steps": [
@@ -190,6 +195,8 @@
       ]
     },
     {
+      "title": "安全故障复位网络",
+      "comment": "仅当急停/过载恢复、温度低于上限且未按启动按钮时允许复位",
       "rungs": [
         {
           "steps": [
@@ -236,6 +243,7 @@
       ]
     },
     {
+      "title": "手动或故障时顺控步归零",
       "rungs": [
         {
           "steps": [
@@ -274,6 +282,7 @@
       ]
     },
     {
+      "title": "周期末停机请求锁存",
       "rungs": [
         {
           "steps": [
@@ -302,6 +311,7 @@
       ]
     },
     {
+      "title": "步45排空滴净后回待机或下一批次",
       "rungs": [
         {
           "steps": [
@@ -326,7 +336,76 @@
               "contact": "#tonPostDrain.Q"
             },
             {
-              "wire": "wDone45"
+              "coil": "#tempDone45"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#tempDone45"
+            },
+            {
+              "nc_contact": "#statStopReq"
+            },
+            {
+              "compare": {
+                "operator": ">",
+                "left": "#batchTarget",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "compare": {
+                "operator": "<",
+                "left": "#statBatchCount",
+                "right": "#batchTarget",
+                "data_type": "Int"
+              }
+            },
+            {
+              "move": {
+                "in": "10",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#tempDone45"
+            },
+            {
+              "nc_contact": "#statStopReq"
+            },
+            {
+              "compare": {
+                "operator": "<=",
+                "left": "#batchTarget",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "move": {
+                "in": "10",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#tempDone45"
             },
             {
               "contact": "#statStopReq"
@@ -343,9 +422,12 @@
           ]
         },
         {
-          "start": "wDone45",
+          "start": "powerrail",
           "end": "wStop",
           "steps": [
+            {
+              "contact": "#tempDone45"
+            },
             {
               "compare": {
                 "operator": ">",
@@ -372,56 +454,11 @@
               "reset_coil": "#statStopReq"
             }
           ]
-        },
-        {
-          "start": "wDone45",
-          "end": null,
-          "steps": [
-            {
-              "nc_contact": "#statStopReq"
-            },
-            {
-              "compare": {
-                "operator": "<",
-                "left": "#statBatchCount",
-                "right": "#batchTarget",
-                "data_type": "Int"
-              }
-            },
-            {
-              "move": {
-                "in": "10",
-                "out": "#statStep"
-              }
-            }
-          ]
-        },
-        {
-          "start": "wDone45",
-          "end": null,
-          "steps": [
-            {
-              "nc_contact": "#statStopReq"
-            },
-            {
-              "compare": {
-                "operator": "<=",
-                "left": "#batchTarget",
-                "right": "0",
-                "data_type": "Int"
-              }
-            },
-            {
-              "move": {
-                "in": "10",
-                "out": "#statStep"
-              }
-            }
-          ]
         }
       ]
     },
     {
+      "title": "步40排空完成计批次并转步45",
       "rungs": [
         {
           "steps": [
@@ -473,6 +510,7 @@
       ]
     },
     {
+      "title": "逆序主顺控步转移（30/20/10/0）",
       "rungs": [
         {
           "steps": [
@@ -621,6 +659,7 @@
       ]
     },
     {
+      "title": "搅拌保持定时器 TONR（暂停断点续行）",
       "rungs": [
         {
           "steps": [
@@ -691,6 +730,7 @@
       ]
     },
     {
+      "title": "进料超时与排空滴净延时定时器",
       "rungs": [
         {
           "steps": [
@@ -777,6 +817,7 @@
       ]
     },
     {
+      "title": "批次计数清零与满批指示",
       "rungs": [
         {
           "steps": [
@@ -819,6 +860,8 @@
       ]
     },
     {
+      "title": "执行机构输出与高液位防溢流硬联锁",
+      "comment": "自动进料步10/20与手动加料均串联常闭高液位触点 I_Contact(#levelHigh) 防溢流",
       "rungs": [
         {
           "steps": [
@@ -844,6 +887,9 @@
                 "right": "10",
                 "data_type": "Int"
               }
+            },
+            {
+              "nc_contact": "#levelHigh"
             },
             {
               "wire": "wVa"
@@ -885,6 +931,9 @@
                 "right": "20",
                 "data_type": "Int"
               }
+            },
+            {
+              "nc_contact": "#levelHigh"
             },
             {
               "wire": "wVb"
@@ -1056,6 +1105,7 @@
       ]
     },
     {
+      "title": "运行状态与诊断输出映射",
       "rungs": [
         {
           "steps": [

@@ -733,6 +733,388 @@ function validateRungConnections(networks) {
   }
 }
 
+function escapeXmlText(str) {
+  return String(str == null ? '' : str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function unescapeXmlText(str) {
+  return String(str == null ? '' : str)
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function extractMultilingualMeta(spec) {
+  if (!isPlainObject(spec)) {
+    return { hasAny: false, blockTitle: null, blockComment: null, networks: [] };
+  }
+  const blockTitle = normalizeMultiText(spec.title);
+  const blockComment = normalizeMultiText(spec.comment);
+  const rawNets = Array.isArray(spec.networks) ? spec.networks : [];
+  const networks = rawNets.map((net, idx) => ({
+    index: idx,
+    title: isPlainObject(net) ? normalizeMultiText(net.title) : null,
+    comment: isPlainObject(net) ? normalizeMultiText(net.comment) : null,
+  }));
+  const hasAny =
+    Boolean(blockTitle || blockComment) ||
+    networks.some((n) => Boolean(n.title || n.comment));
+  return { hasAny, blockTitle, blockComment, networks };
+}
+
+function findTopLevelObjectListSpan(region, searchFrom = 0) {
+  const tagRe = /<(\/)?ObjectList(?:\s[^>]*)?(\/)?>/g;
+  tagRe.lastIndex = searchFrom;
+  let depth = 0;
+  let openStart = -1;
+  let innerStart = -1;
+  let m;
+  while ((m = tagRe.exec(region)) !== null) {
+    const isClose = Boolean(m[1]);
+    const isSelfClose = Boolean(m[2]);
+    if (depth === 0) {
+      if (isClose) continue;
+      if (isSelfClose) {
+        return {
+          fullStart: m.index,
+          fullEnd: m.index + m[0].length,
+          innerStart: null,
+          innerEnd: null,
+          selfClosing: true,
+        };
+      }
+      openStart = m.index;
+      innerStart = m.index + m[0].length;
+      depth = 1;
+    } else {
+      if (isClose) {
+        depth--;
+        if (depth === 0) {
+          return {
+            fullStart: openStart,
+            fullEnd: m.index + m[0].length,
+            innerStart,
+            innerEnd: m.index,
+            selfClosing: false,
+          };
+        }
+      } else if (!isSelfClose) {
+        depth++;
+      }
+    }
+  }
+  return null;
+}
+
+function pickTextForCulture(multi, culture) {
+  if (!multi) return '';
+  return /^zh/i.test(String(culture || '').trim()) ? multi.zh : multi.en;
+}
+
+function buildMultilingualTextElement(compositionName, multi, cultures, nextHexId, indent = '      ') {
+  const lines = [
+    `${indent}<MultilingualText ID="${nextHexId()}" CompositionName="${compositionName}">`,
+    `${indent}  <ObjectList>`,
+  ];
+  for (const culture of cultures) {
+    const textVal = escapeXmlText(pickTextForCulture(multi, culture));
+    lines.push(
+      `${indent}    <MultilingualTextItem ID="${nextHexId()}" CompositionName="Items">`,
+      `${indent}      <AttributeList>`,
+      `${indent}        <Culture>${escapeXmlText(culture)}</Culture>`,
+      `${indent}        <Text>${textVal}</Text>`,
+      `${indent}      </AttributeList>`,
+      `${indent}    </MultilingualTextItem>`
+    );
+  }
+  lines.push(`${indent}  </ObjectList>`, `${indent}</MultilingualText>`);
+  return lines.join('\n');
+}
+
+function buildMultilingualItemElement(culture, textVal, nextHexId, indent = '          ') {
+  return [
+    `${indent}<MultilingualTextItem ID="${nextHexId()}" CompositionName="Items">`,
+    `${indent}  <AttributeList>`,
+    `${indent}    <Culture>${escapeXmlText(culture)}</Culture>`,
+    `${indent}    <Text>${escapeXmlText(textVal)}</Text>`,
+    `${indent}  </AttributeList>`,
+    `${indent}</MultilingualTextItem>`,
+  ].join('\n');
+}
+
+function upsertMultilingualTextInObjectListBody(body, compositionName, multi, cultures, nextHexId, indent = '      ') {
+  if (!multi) return { body, updated: false };
+  const mlRe = new RegExp(
+    `(<MultilingualText\\b[^>]*CompositionName="${compositionName}"[^>]*>)([\\s\\S]*?)(<\\/MultilingualText>)`,
+    'i'
+  );
+  const match = mlRe.exec(body);
+  if (!match) {
+    const el = buildMultilingualTextElement(compositionName, multi, cultures, nextHexId, indent);
+    const trimmedEnd = body.replace(/\s+$/, '');
+    const sep = trimmedEnd ? '\n' : '';
+    const updatedBody = `${trimmedEnd}${sep}${el}\n${indent.slice(0, Math.max(0, indent.length - 2))}`;
+    return { body: updatedBody, updated: true };
+  }
+
+  let mlInner = match[2];
+  const seenCultures = new Set();
+  const itemRe = /(<MultilingualTextItem\b[^>]*>)([\s\S]*?)(<\/MultilingualTextItem>)/gi;
+  mlInner = mlInner.replace(itemRe, (fullItem, openTag, itemBody, closeTag) => {
+    const cMatch = /<Culture>([^<]*)<\/Culture>/i.exec(itemBody);
+    const culture = cMatch ? unescapeXmlText(cMatch[1]).trim() : '';
+    if (culture) seenCultures.add(culture);
+    const textVal = escapeXmlText(pickTextForCulture(multi, culture || cultures[0] || 'zh-CN'));
+    let replacedItemBody;
+    if (/<Text\s*\/>/i.test(itemBody)) {
+      replacedItemBody = itemBody.replace(/<Text\s*\/>/i, `<Text>${textVal}</Text>`);
+    } else if (/<Text>[\s\S]*?<\/Text>/i.test(itemBody)) {
+      replacedItemBody = itemBody.replace(/<Text>[\s\S]*?<\/Text>/i, `<Text>${textVal}</Text>`);
+    } else {
+      replacedItemBody = itemBody.replace(/<\/AttributeList>/i, `  <Text>${textVal}</Text>\n        </AttributeList>`);
+    }
+    return `${openTag}${replacedItemBody}${closeTag}`;
+  });
+
+  const missingCultures = cultures.filter((c) => !seenCultures.has(c));
+  if (missingCultures.length > 0) {
+    const extraItems = missingCultures
+      .map((c) => buildMultilingualItemElement(c, pickTextForCulture(multi, c), nextHexId, `${indent}    `))
+      .join('\n');
+    if (/<\/ObjectList>/i.test(mlInner)) {
+      mlInner = mlInner.replace(/<\/ObjectList>/i, `${extraItems}\n${indent}  </ObjectList>`);
+    } else {
+      mlInner = `\n${indent}  <ObjectList>\n${extraItems}\n${indent}  </ObjectList>\n${indent}`;
+    }
+  }
+
+  const replaced = `${body.slice(0, match.index)}${match[1]}${mlInner}${match[3]}${body.slice(match.index + match[0].length)}`;
+  return { body: replaced, updated: true };
+}
+
+function injectSimaticMlMultilingualTexts(xmlText, specOrMeta, opts = {}) {
+  if (typeof xmlText !== 'string' || !xmlText.trim()) {
+    return { ok: false, error: 'SimaticML XML 不能为空。' };
+  }
+  const hasBom = xmlText.charCodeAt(0) === 0xfeff;
+  const src = hasBom ? xmlText.slice(1) : xmlText;
+
+  const meta =
+    isPlainObject(specOrMeta) && Array.isArray(specOrMeta.networks) && ('blockTitle' in specOrMeta || 'hasAny' in specOrMeta)
+      ? specOrMeta
+      : extractMultilingualMeta(specOrMeta);
+
+  if (!meta.hasAny) {
+    return {
+      ok: true,
+      xml: xmlText,
+      cultures: [],
+      blockTitleInjected: false,
+      blockCommentInjected: false,
+      networksInjected: 0,
+    };
+  }
+
+  let maxId = 0;
+  for (const m of src.matchAll(/\bID="([0-9A-Fa-f]+)"/g)) {
+    const n = parseInt(m[1], 16);
+    if (!Number.isNaN(n) && n > maxId) maxId = n;
+  }
+  const nextHexId = () => (++maxId).toString(16).toUpperCase();
+
+  const detectedCultures = [];
+  const seenC = new Set();
+  for (const m of src.matchAll(/<Culture>([^<]+)<\/Culture>/gi)) {
+    const c = unescapeXmlText(m[1]).trim();
+    if (c && !seenC.has(c)) {
+      seenC.add(c);
+      detectedCultures.push(c);
+    }
+  }
+  const fallbackCultures =
+    Array.isArray(opts.defaultCultures) && opts.defaultCultures.length > 0 ? opts.defaultCultures : ['zh-CN'];
+  const cultures = detectedCultures.length > 0 ? detectedCultures : fallbackCultures;
+
+  const cuMatches = [...src.matchAll(/<SW\.Blocks\.CompileUnit\b[^>]*>[\s\S]*?<\/SW\.Blocks\.CompileUnit>/g)];
+  if (meta.networks.length > 0 && cuMatches.length !== meta.networks.length) {
+    return {
+      ok: false,
+      error: `SimaticML CompileUnit 数量 (${cuMatches.length}) 与 lad-spec 网络数量 (${meta.networks.length}) 不一致，已中止注入。`,
+    };
+  }
+
+  let networksInjected = 0;
+  const updatedCompileUnits = cuMatches.map((cuMatch, idx) => {
+    const cuXml = cuMatch[0];
+    const netMeta = meta.networks[idx];
+    if (!netMeta || (!netMeta.title && !netMeta.comment)) {
+      return cuXml;
+    }
+
+    const attrEnd = cuXml.indexOf('</AttributeList>');
+    const searchFrom = attrEnd >= 0 ? attrEnd + '</AttributeList>'.length : 0;
+    const objSpan = findTopLevelObjectListSpan(cuXml, searchFrom);
+
+    let objBody;
+    let beforeObj;
+    let afterObj;
+    if (!objSpan) {
+      beforeObj = `${cuXml.slice(0, searchFrom)}\n        <ObjectList>`;
+      objBody = '\n';
+      afterObj = `</ObjectList>${cuXml.slice(searchFrom)}`;
+    } else if (objSpan.selfClosing) {
+      beforeObj = `${cuXml.slice(0, objSpan.fullStart)}<ObjectList>`;
+      objBody = '\n';
+      afterObj = `</ObjectList>${cuXml.slice(objSpan.fullEnd)}`;
+    } else {
+      beforeObj = cuXml.slice(0, objSpan.innerStart);
+      objBody = cuXml.slice(objSpan.innerStart, objSpan.innerEnd);
+      afterObj = cuXml.slice(objSpan.innerEnd);
+    }
+
+    let changed = false;
+    if (netMeta.comment) {
+      const r = upsertMultilingualTextInObjectListBody(objBody, 'Comment', netMeta.comment, cultures, nextHexId, '          ');
+      objBody = r.body;
+      if (r.updated) changed = true;
+    }
+    if (netMeta.title) {
+      const r = upsertMultilingualTextInObjectListBody(objBody, 'Title', netMeta.title, cultures, nextHexId, '          ');
+      objBody = r.body;
+      if (r.updated) changed = true;
+    }
+    if (changed) networksInjected++;
+    return `${beforeObj}${objBody}${afterObj}`;
+  });
+
+  // Replace CompileUnits with unique placeholders before updating block-level ObjectList
+  const placeholders = [];
+  let working = '';
+  let lastPos = 0;
+  for (let i = 0; i < cuMatches.length; i++) {
+    const m = cuMatches[i];
+    const ph = `__TIA_COMPILE_UNIT_${i}_${maxId}__`;
+    placeholders.push({ ph, xml: updatedCompileUnits[i] });
+    working += src.slice(lastPos, m.index) + ph;
+    lastPos = m.index + m[0].length;
+  }
+  working += src.slice(lastPos);
+
+  let blockTitleInjected = false;
+  let blockCommentInjected = false;
+  if (meta.blockTitle || meta.blockComment) {
+    const blkMatch = /<SW\.Blocks\.(?:FB|FC|OB)\b[^>]*>/i.exec(working);
+    if (!blkMatch) {
+      return { ok: false, error: '未在 XML 中找到 <SW.Blocks.FB|FC|OB> 根节点。' };
+    }
+    const blkStart = blkMatch.index + blkMatch[0].length;
+    const attrEnd = working.indexOf('</AttributeList>', blkStart);
+    const searchFrom = attrEnd >= 0 ? attrEnd + '</AttributeList>'.length : blkStart;
+    const objSpan = findTopLevelObjectListSpan(working, searchFrom);
+
+    let objBody;
+    let beforeObj;
+    let afterObj;
+    if (!objSpan) {
+      beforeObj = `${working.slice(0, searchFrom)}\n    <ObjectList>`;
+      objBody = '\n';
+      afterObj = `</ObjectList>${working.slice(searchFrom)}`;
+    } else if (objSpan.selfClosing) {
+      beforeObj = `${working.slice(0, objSpan.fullStart)}<ObjectList>`;
+      objBody = '\n';
+      afterObj = `</ObjectList>${working.slice(objSpan.fullEnd)}`;
+    } else {
+      beforeObj = working.slice(0, objSpan.innerStart);
+      objBody = working.slice(objSpan.innerStart, objSpan.innerEnd);
+      afterObj = working.slice(objSpan.innerEnd);
+    }
+
+    if (meta.blockComment) {
+      const r = upsertMultilingualTextInObjectListBody(objBody, 'Comment', meta.blockComment, cultures, nextHexId, '      ');
+      objBody = r.body;
+      blockCommentInjected = r.updated;
+    }
+    if (meta.blockTitle) {
+      const r = upsertMultilingualTextInObjectListBody(objBody, 'Title', meta.blockTitle, cultures, nextHexId, '      ');
+      objBody = r.body;
+      blockTitleInjected = r.updated;
+    }
+    working = `${beforeObj}${objBody}${afterObj}`;
+  }
+
+  for (const { ph, xml } of placeholders) {
+    working = working.split(ph).join(xml);
+  }
+
+  return {
+    ok: true,
+    xml: (hasBom ? '\uFEFF' : '') + working,
+    cultures,
+    blockTitleInjected,
+    blockCommentInjected,
+    networksInjected,
+  };
+}
+
+function parseMultilingualTextsFromObjectListBody(body) {
+  const result = { title: {}, comment: {} };
+  if (!body) return result;
+  const mlRe = /<MultilingualText\b[^>]*CompositionName="(Title|Comment)"[^>]*>([\s\S]*?)<\/MultilingualText>/gi;
+  let m;
+  while ((m = mlRe.exec(body)) !== null) {
+    const kind = m[1].toLowerCase();
+    const target = kind === 'title' ? result.title : result.comment;
+    const itemRe = /<MultilingualTextItem\b[^>]*>([\s\S]*?)<\/MultilingualTextItem>/gi;
+    let im;
+    while ((im = itemRe.exec(m[2])) !== null) {
+      const cm = /<Culture>([^<]*)<\/Culture>/i.exec(im[1]);
+      const tm = /<Text>([\s\S]*?)<\/Text>/i.exec(im[1]);
+      if (cm && tm) {
+        const culture = unescapeXmlText(cm[1]).trim();
+        const textVal = unescapeXmlText(tm[1]);
+        if (culture && textVal) target[culture] = textVal;
+      }
+    }
+  }
+  return result;
+}
+
+function extractSimaticMlMultilingualTexts(xmlText) {
+  const src = String(xmlText || '').replace(/^\uFEFF/, '');
+  const cuMatches = [...src.matchAll(/<SW\.Blocks\.CompileUnit\b[^>]*>[\s\S]*?<\/SW\.Blocks\.CompileUnit>/g)];
+  const networks = cuMatches.map((m, idx) => {
+    const cuXml = m[0];
+    const attrEnd = cuXml.indexOf('</AttributeList>');
+    const span = findTopLevelObjectListSpan(cuXml, attrEnd >= 0 ? attrEnd + '</AttributeList>'.length : 0);
+    const body = span && !span.selfClosing ? cuXml.slice(span.innerStart, span.innerEnd) : '';
+    const parsed = parseMultilingualTextsFromObjectListBody(body);
+    return { index: idx, title: parsed.title, comment: parsed.comment };
+  });
+
+  const withoutCus = src.replace(/<SW\.Blocks\.CompileUnit\b[^>]*>[\s\S]*?<\/SW\.Blocks\.CompileUnit>/g, '');
+  const blkMatch = /<SW\.Blocks\.(?:FB|FC|OB)\b[^>]*>/i.exec(withoutCus);
+  let blockParsed = { title: {}, comment: {} };
+  if (blkMatch) {
+    const blkStart = blkMatch.index + blkMatch[0].length;
+    const attrEnd = withoutCus.indexOf('</AttributeList>', blkStart);
+    const span = findTopLevelObjectListSpan(withoutCus, attrEnd >= 0 ? attrEnd + '</AttributeList>'.length : blkStart);
+    if (span && !span.selfClosing) {
+      blockParsed = parseMultilingualTextsFromObjectListBody(withoutCus.slice(span.innerStart, span.innerEnd));
+    }
+  }
+
+  return {
+    title: blockParsed.title,
+    comment: blockParsed.comment,
+    networks,
+  };
+}
+
 function normalizeMultiText(raw) {
   if (raw === undefined || raw === null) return null;
   if (typeof raw === 'string') {
@@ -804,15 +1186,14 @@ function renderLadBlock(spec, opts = {}) {
 
   const mlcEntries = [];
   const warnings = [];
-  const blockTitle = normalizeMultiText(spec.title);
-  const blockComment = normalizeMultiText(spec.comment);
-  const hasAnyTitle =
-    Boolean(blockTitle || blockComment) ||
-    (Array.isArray(spec.networks) && spec.networks.some((n) => isPlainObject(n) && (n.title || n.comment)));
+  const multilingualMeta = extractMultilingualMeta(spec);
+  const blockTitle = multilingualMeta.blockTitle;
+  const blockComment = multilingualMeta.blockComment;
+  const hasAnyTitle = multilingualMeta.hasAny;
 
   if (dialect === 'v20' && hasAnyTitle) {
     warnings.push(
-      'TIA V20 .s7dcl 不兼容 V21 YAML .s7res 多语言标题，已自动降级为 <root />（如需中文网络标题请改用 XML 或升级至 V21）。'
+      'TIA V20 .s7dcl 不兼容 V21 YAML .s7res 多语言标题，.s7res 将使用 <root /> 占位；通过 Gateway D d_write_block 写入时将自动通过 SimaticML XML 注入中文标题与注释。'
     );
   }
 
@@ -966,6 +1347,8 @@ function renderLadBlock(spec, opts = {}) {
     name,
     kind,
     dialect,
+    hasMultilingualMeta: hasAnyTitle,
+    multilingualMeta,
     s7dcl: lines.join('\n') + '\n',
     resContent: dialect === 'v21' ? buildS7ResYaml(mlcEntries) : '<root />',
     ...(warnings.length > 0 ? { warnings } : {}),
@@ -1426,4 +1809,7 @@ module.exports = {
   validateS7dclSource,
   stripS7dclComments,
   renderLadAsciiPreview,
+  extractMultilingualMeta,
+  injectSimaticMlMultilingualTexts,
+  extractSimaticMlMultilingualTexts,
 };

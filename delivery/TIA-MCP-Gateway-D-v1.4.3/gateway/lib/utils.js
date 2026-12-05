@@ -61,8 +61,9 @@ function hasNonAscii(text) {
  *  - .s7dcl / .s7res / .xml → 一律带 BOM
  */
 function writeBlockFile(filePath, content, format) {
-  const needsBom = format === 'scl' ? hasNonAscii(content) : true;
-  const payload = needsBom ? '\uFEFF' + content : content;
+  const clean = String(content == null ? '' : content).replace(/^\uFEFF+/, '');
+  const needsBom = format === 'scl' ? hasNonAscii(clean) : true;
+  const payload = needsBom ? '\uFEFF' + clean : clean;
   ensureDir(path.dirname(filePath));
   fs.writeFileSync(filePath, payload, 'utf8');
   return { path: filePath, bom: needsBom, bytes: Buffer.byteLength(payload, 'utf8') };

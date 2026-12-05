@@ -18,6 +18,52 @@ const REPO_ROOT = path.resolve(__dirname, '..', '..');
 const NODE_EXE = path.join(REPO_ROOT, 'delivery', 'TIA-MCP-Gateway-D-v1.4.3', 'gateway', 'runtime', 'node.exe');
 const GATEWAY_JS = path.join(REPO_ROOT, 'delivery', 'TIA-MCP-Gateway-D-v1.4.3', 'gateway', 'gateway.js');
 const LAD_DIR = path.join(REPO_ROOT, 'benchmarks', 'lad_industrial');
+const { extractSimaticMlMultilingualTexts } = require(
+  path.join(REPO_ROOT, 'delivery', 'TIA-MCP-Gateway-D-v1.4.3', 'gateway', 'lib', 'lad_builder.js')
+);
+
+function pickFirstText(mapObj) {
+  if (!mapObj || typeof mapObj !== 'object') return '';
+  if (mapObj['zh-CN']) return mapObj['zh-CN'];
+  if (mapObj['en-US']) return mapObj['en-US'];
+  const vals = Object.values(mapObj).filter((v) => typeof v === 'string' && v.length > 0);
+  return vals[0] || '';
+}
+
+function readXmlFromReadBlockRes(rd) {
+  const files = (rd && rd.files) || [];
+  const omitted = (rd && rd.omitted_files) || [];
+  const target = files.find((f) => f && /\.xml$/i.test(f.name || '')) || files[0] || omitted[0];
+  if (!target) throw new Error(`d_read_block(xml) returned no XML file: ${JSON.stringify(rd)}`);
+  if (typeof target.content === 'string') return target.content;
+  if (target.path && fs.existsSync(target.path)) return fs.readFileSync(target.path, 'utf8');
+  throw new Error(`d_read_block(xml) XML content unavailable: ${JSON.stringify(target)}`);
+}
+
+function assertSpecTitlesRoundTrip(specObj, xmlText, label) {
+  const parsed = extractSimaticMlMultilingualTexts(xmlText);
+  if (specObj.title) {
+    const expected = typeof specObj.title === 'string' ? specObj.title : specObj.title.zh || specObj.title.en;
+    assert.strictEqual(pickFirstText(parsed.title), expected, `${label} block title mismatch`);
+  }
+  if (specObj.comment) {
+    const expected = typeof specObj.comment === 'string' ? specObj.comment : specObj.comment.zh || specObj.comment.en;
+    assert.strictEqual(pickFirstText(parsed.comment), expected, `${label} block comment mismatch`);
+  }
+  assert.strictEqual(parsed.networks.length, specObj.networks.length, `${label} network count mismatch`);
+  for (let i = 0; i < specObj.networks.length; i++) {
+    const net = specObj.networks[i];
+    if (net.title) {
+      const expected = typeof net.title === 'string' ? net.title : net.title.zh || net.title.en;
+      assert.strictEqual(pickFirstText(parsed.networks[i].title), expected, `${label} network ${i + 1} title mismatch`);
+    }
+    if (net.comment) {
+      const expected = typeof net.comment === 'string' ? net.comment : net.comment.zh || net.comment.en;
+      assert.strictEqual(pickFirstText(parsed.networks[i].comment), expected, `${label} network ${i + 1} comment mismatch`);
+    }
+  }
+  return parsed;
+}
 
 function parseGatewayJson(res) {
   const txt = res && res.text ? res.text : typeof res === 'string' ? res : JSON.stringify(res || {});
@@ -404,9 +450,11 @@ async function main() {
     record('PlcBuildAndImport(globaldb DB_PlantIO)', dbImport && dbImport.ok !== false, dbImport.importedBlocks || 'imported');
 
     // 4. Write the 3 industrial LAD FBs using d_write_block(format: 'lad-spec', confirm: true, read_back: true)
+    //    and verify V20 Chinese block/network title & comment XML injection round-trip read-back!
     const fbNames = ['FB_LiquidMixer_LAD', 'FB_MultiStationSort_LAD', 'FB_DualPumpControl_LAD'];
     for (const fb of fbNames) {
       const specContent = fs.readFileSync(path.join(LAD_DIR, `${fb}.lad-spec.json`), 'utf8');
+      const specObj = JSON.parse(specContent);
       const wr = await gwCall(
         gw,
         'd_write_block',
@@ -418,11 +466,16 @@ async function main() {
           confirm: true,
           read_back: true,
         },
-        90000
+        120000
       );
-      record(`d_write_block(${fb})`, wr && wr.ok !== false && wr.executed === true, {
+      const rdXmlRes = await gwCall(gw, 'd_read_block', { block: fb, format: 'xml', plc: 'PLC_1' }, 60000);
+      const xmlText = readXmlFromReadBlockRes(rdXmlRes);
+      const parsedTitles = assertSpecTitlesRoundTrip(specObj, xmlText, fb);
+      record(`d_write_block(${fb})`, wr && wr.ok !== false && wr.executed === true && wr.v20TitleInjection && wr.v20TitleInjection.ok === true, {
         executed: wr.executed,
         readBackOk: !!(wr.readBack && wr.readBack.ok !== false),
+        v20TitleInjection: wr.v20TitleInjection,
+        roundTripNetworks: parsedTitles.networks.length,
         warnings: wr.warnings ? wr.warnings.length : 0,
       });
     }
@@ -455,11 +508,17 @@ async function main() {
     );
     record(
       'd_write_block(transactional valid)',
-      txValidRes && txValidRes.ok !== false && txValidRes.executed === true && txValidRes.transactional === true,
+      txValidRes &&
+        txValidRes.ok !== false &&
+        txValidRes.executed === true &&
+        txValidRes.transactional === true &&
+        txValidRes.v20TitleInjection &&
+        txValidRes.v20TitleInjection.ok === true,
       {
         executed: txValidRes.executed,
         backupState: txValidRes.backup && (txValidRes.backup.status || txValidRes.backup.state),
         backupPath: txValidRes.backup && txValidRes.backup.path ? path.basename(txValidRes.backup.path) : null,
+        v20TitleInjection: txValidRes.v20TitleInjection,
       }
     );
 
@@ -528,7 +587,7 @@ async function main() {
       });
     }
 
-    // 7. Write OB1 Main in LAD via d_write_block(format: 'lad-spec') calling all 3 FBs
+    // 7. Write OB1 Main in LAD via d_write_block(format: 'lad-spec') calling all 3 FBs + verify Chinese title round-trip
     const mainSpec = buildMainOb1Spec();
     const wrMain = await gwCall(
       gw,
@@ -536,10 +595,18 @@ async function main() {
       { block: 'Main', format: 'lad-spec', plc: 'PLC_1', content: JSON.stringify(mainSpec, null, 2), confirm: true, read_back: true },
       120000
     );
-    record('d_write_block(Main OB1 LAD)', wrMain && wrMain.ok !== false && wrMain.executed === true, {
-      executed: wrMain.executed,
-      readBackOk: !!(wrMain.readBack && wrMain.readBack.ok !== false),
-    });
+    const rdMainXml = await gwCall(gw, 'd_read_block', { block: 'Main', format: 'xml', plc: 'PLC_1' }, 60000);
+    const mainParsedTitles = assertSpecTitlesRoundTrip(mainSpec, readXmlFromReadBlockRes(rdMainXml), 'Main');
+    record(
+      'd_write_block(Main OB1 LAD)',
+      wrMain && wrMain.ok !== false && wrMain.executed === true && wrMain.v20TitleInjection && wrMain.v20TitleInjection.ok === true,
+      {
+        executed: wrMain.executed,
+        readBackOk: !!(wrMain.readBack && wrMain.readBack.ok !== false),
+        v20TitleInjection: wrMain.v20TitleInjection,
+        roundTripNetworks: mainParsedTitles.networks.length,
+      }
+    );
 
     // 8. d_compile -> assert 0 errors, 0 warnings
     const cmp = await gwCall(gw, 'd_compile', { plc: 'PLC_1' }, 120000);

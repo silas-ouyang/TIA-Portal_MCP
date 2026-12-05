@@ -349,6 +349,34 @@
             "manPump2": false
           },
           "expectedOutputs": {
+            "sensorFault": false,
+            "faultActive": false,
+            "faultCode": 0,
+            "pressureBar": 0,
+            "pump1Run": true
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "waterLevelOk": true,
+            "pump1OverloadNC": true,
+            "pump2OverloadNC": true,
+            "rawPressure": -5000,
+            "lowPressBar": 3,
+            "highPressBar": 6,
+            "switchDeadband": "T#300ms",
+            "dryRunDelay": "T#400ms",
+            "manPump1": false,
+            "manPump2": false
+          },
+          "expectedOutputs": {
             "sensorFault": true,
             "faultActive": true,
             "faultCode": 2,
@@ -357,7 +385,7 @@
           }
         },
         {
-          "step": 3,
+          "step": 4,
           "scanCycleOrDuration": "1 scan cycle",
           "inputs": {
             "autoMode": true,
@@ -384,7 +412,7 @@
           }
         },
         {
-          "step": 4,
+          "step": 5,
           "scanCycleOrDuration": "1 scan cycle",
           "inputs": {
             "autoMode": true,
@@ -651,6 +679,117 @@
           "expectedOutputs": {
             "pump1Run": false,
             "pump2Run": true
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC08_INVALID_PRESSURE_PARAM_PROTECTION",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "waterLevelOk": true,
+            "pump1OverloadNC": true,
+            "pump2OverloadNC": true,
+            "rawPressure": 5530,
+            "lowPressBar": 3,
+            "highPressBar": 6,
+            "switchDeadband": "T#300ms",
+            "dryRunDelay": "T#400ms",
+            "manPump1": false,
+            "manPump2": false
+          },
+          "expectedOutputs": {
+            "systemRunning": true,
+            "pump1Run": true,
+            "faultActive": false
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "waterLevelOk": true,
+            "pump1OverloadNC": true,
+            "pump2OverloadNC": true,
+            "rawPressure": 5530,
+            "lowPressBar": 6,
+            "highPressBar": 6,
+            "switchDeadband": "T#300ms",
+            "dryRunDelay": "T#400ms",
+            "manPump1": false,
+            "manPump2": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 5,
+            "systemRunning": false,
+            "pump1Run": false,
+            "pump2Run": false
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "waterLevelOk": true,
+            "pump1OverloadNC": true,
+            "pump2OverloadNC": true,
+            "rawPressure": 5530,
+            "lowPressBar": 7,
+            "highPressBar": 4,
+            "switchDeadband": "T#300ms",
+            "dryRunDelay": "T#400ms",
+            "manPump1": false,
+            "manPump2": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 5,
+            "pump1Run": false
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "waterLevelOk": true,
+            "pump1OverloadNC": true,
+            "pump2OverloadNC": true,
+            "rawPressure": 13824,
+            "lowPressBar": 3,
+            "highPressBar": 6,
+            "switchDeadband": "T#300ms",
+            "dryRunDelay": "T#400ms",
+            "manPump1": false,
+            "manPump2": false
+          },
+          "expectedOutputs": {
+            "faultActive": false,
+            "faultCode": 0,
+            "pressureBar": 5
           }
         }
       ]

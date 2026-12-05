@@ -15,276 +15,12 @@ function writeUtf8Bom(filePath, content) {
   fs.writeFileSync(filePath, Buffer.concat([Buffer.from([0xef, 0xbb, 0xbf]), Buffer.from(clean, 'utf8')]));
 }
 
-function buildLiquidMixer() {
-  const spec = {
-    name: 'FB_LiquidMixer_LAD',
-    kind: 'FB',
-    interface: {
-      input: {
-        autoMode: 'Bool',
-        startCmd: 'Bool',
-        stopCmd: 'Bool',
-        pauseCmd: 'Bool',
-        eStopNC: 'Bool',
-        faultReset: 'Bool',
-        mixerOverloadNC: 'Bool',
-        levelLow: 'Bool',
-        levelMed: 'Bool',
-        levelHigh: 'Bool',
-        tempActual: 'Real',
-        tempSetpoint: 'Real',
-        tempHighLimit: 'Real',
-        mixTime: 'Time',
-        drainDelay: 'Time',
-        fillTimeout: 'Time',
-        batchTarget: 'Int',
-        clearCount: 'Bool',
-        manValveA: 'Bool',
-        manValveB: 'Bool',
-        manDrain: 'Bool',
-        manMixer: 'Bool',
-      },
-      output: {
-        valveA: 'Bool',
-        valveB: 'Bool',
-        drainValve: 'Bool',
-        mixerMotor: 'Bool',
-        heaterOn: 'Bool',
-        running: 'Bool',
-        paused: 'Bool',
-        faultActive: 'Bool',
-        faultCode: 'Int',
-        stepNo: 'Int',
-        batchCount: 'Int',
-        batchFull: 'Bool',
-      },
-      static: {
-        statStep: { type: 'Int', default: '0' },
-        statFault: { type: 'Bool', default: 'FALSE' },
-        statFaultCode: { type: 'Int', default: '0' },
-        statStopReq: { type: 'Bool', default: 'FALSE' },
-        statStartEdge: { type: 'Bool', default: 'FALSE' },
-        statBatchCount: { type: 'Int', default: '0' },
-        tonrMix: 'TONR_TIME',
-        tonFillTimeout: 'TON_TIME',
-        tonPostDrain: 'TON_TIME',
-      },
-    },
-    networks: [
-      // N1: 故障锁存与故障码记录（1=急停, 2=搅拌过载, 3=超温, 4=进料超时）
-      {
-        rungs: [
-          {
-            steps: [{ nc_contact: '#eStopNC' }, { wire: 'w1' }, { set_coil: '#statFault' }],
-          },
-          { start: 'w1', end: null, steps: [{ move: { in: '1', out: '#statFaultCode' } }] },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [{ nc_contact: '#mixerOverloadNC' }, { wire: 'w2' }, { set_coil: '#statFault' }],
-          },
-          { start: 'w2', end: null, steps: [{ move: { in: '2', out: '#statFaultCode' } }] },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [
-              { compare: { operator: '>=', left: '#tempActual', right: '#tempHighLimit', data_type: 'Real' } },
-              { wire: 'w3' },
-              { set_coil: '#statFault' },
-            ],
-          },
-          { start: 'w3', end: null, steps: [{ move: { in: '3', out: '#statFaultCode' } }] },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [{ contact: '#tonFillTimeout.Q' }, { wire: 'w4' }, { set_coil: '#statFault' }],
-          },
-          { start: 'w4', end: null, steps: [{ move: { in: '4', out: '#statFaultCode' } }] },
-        ],
-      },
-      // N2: 安全故障复位
-      {
-        rungs: [
-          {
-            steps: [
-              { contact: '#faultReset' },
-              { contact: '#eStopNC' },
-              { contact: '#mixerOverloadNC' },
-              { compare: { operator: '<', left: '#tempActual', right: '#tempHighLimit', data_type: 'Real' } },
-              { nc_contact: '#startCmd' },
-              { wire: 'w1' },
-              { reset_coil: '#statFault' },
-            ],
-          },
-          { start: 'w1', end: null, steps: [{ move: { in: '0', out: '#statFaultCode' } }] },
-        ],
-      },
-      // N3: 手动或故障时顺控步归零并清停止请求
-      {
-        rungs: [
-          {
-            steps: [{ nc_contact: '#autoMode' }, { wire: 'w1' }, { move: { in: '0', out: '#statStep' } }],
-          },
-          { start: 'powerrail', end: 'w1', steps: [{ contact: '#statFault' }] },
-          { start: 'w1', end: null, steps: [{ reset_coil: '#statStopReq' }] },
-        ],
-      },
-      // N4: 自动运行中周期末停机请求锁存
-      {
-        rungs: [
-          {
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { compare: { operator: '>', left: '#statStep', right: '0', data_type: 'Int' } },
-              { contact: '#stopCmd' },
-              { set_coil: '#statStopReq' },
-            ],
-          },
-        ],
-      },
-      // N5: 逆序顺控步转移（Step 45 -> 0/10）
-      {
-        rungs: [
-          {
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { nc_contact: '#pauseCmd' },
-              { compare: { operator: '==', left: '#statStep', right: '45', data_type: 'Int' } },
-              { contact: '#tonPostDrain.Q' },
-              { wire: 'wDone45' },
-              { contact: '#statStopReq' },
-              { wire: 'wStop' },
-              { move: { in: '0', out: '#statStep' } },
-            ],
-          },
-          {
-            start: 'wDone45',
-            end: 'wStop',
-            steps: [
-              { compare: { operator: '>', left: '#batchTarget', right: '0', data_type: 'Int' } },
-              { compare: { operator: '>=', left: '#statBatchCount', right: '#batchTarget', data_type: 'Int' } },
-            ],
-          },
-          { start: 'wStop', end: null, steps: [{ reset_coil: '#statStopReq' }] },
-          {
-            start: 'wDone45',
-            end: null,
-            steps: [
-              { nc_contact: '#statStopReq' },
-              { compare: { operator: '<', left: '#statBatchCount', right: '#batchTarget', data_type: 'Int' } },
-              { move: { in: '10', out: '#statStep' } },
-            ],
-          },
-          {
-            start: 'wDone45',
-            end: null,
-            steps: [
-              { nc_contact: '#statStopReq' },
-              { compare: { operator: '<=', left: '#batchTarget', right: '0', data_type: 'Int' } },
-              { move: { in: '10', out: '#statStep' } },
-            ],
-          },
-        ],
-      },
-      // N6: Step 40 (排料完成 -> 计批次并进入 Step 45 滴净延时)
-      {
-        rungs: [
-          {
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { nc_contact: '#pauseCmd' },
-              { compare: { operator: '==', left: '#statStep', right: '40', data_type: 'Int' } },
-              { nc_contact: '#levelLow' },
-              { wire: 'w40' },
-              { add: { data_type: 'Int', in1: '#statBatchCount', in2: '1', out: '#statBatchCount' } },
-            ],
-          },
-          { start: 'w40', end: null, steps: [{ move: { in: '45', out: '#statStep' } }] },
-        ],
-      },
-      // N7: Step 30 (搅拌计时到 -> Step 40), Step 20 (高位到 -> Step 30), Step 10 (中位到 -> Step 20), Step 0 (启动 -> Step 10)
-      {
-        rungs: [
-          {
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { nc_contact: '#pauseCmd' },
-              { compare: { operator: '==', left: '#statStep', right: '30', data_type: 'Int' } },
-              { contact: '#tonrMix.Q' },
-              { move: { in: '40', out: '#statStep' } },
-            ],
-          },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { nc_contact: '#pauseCmd' },
-              { compare: { operator: '==', left: '#statStep', right: '20', data_type: 'Int' } },
-              { contact: '#levelHigh' },
-              { move: { in: '30', out: '#statStep' } },
-            ],
-          },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { nc_contact: '#pauseCmd' },
-              { compare: { operator: '==', left: '#statStep', right: '10', data_type: 'Int' } },
-              { contact: '#levelMed' },
-              { move: { in: '20', out: '#statStep' } },
-            ],
-          },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { nc_contact: '#pauseCmd' },
-              { compare: { operator: '==', left: '#statStep', right: '0', data_type: 'Int' } },
-              { nc_contact: '#stopCmd' },
-              { contact: '#startCmd' },
-              { p_box: '#statStartEdge' },
-              { wire: 'wStart' },
-              { move: { in: '10', out: '#statStep' } },
-            ],
-          },
-          { start: 'wStart', end: null, steps: [{ reset_coil: '#statStopReq' }] },
-        ],
-      },
-      // N8: TONR 断点续行搅拌定时器 + TON 进料超时 + TON 排空滴净延时
-      {
-        rungs: [
-          {
-            steps: [
-              { contact: '#autoMode' },
-              { nc_contact: '#statFault' },
-              { nc_contact: '#pauseCmd' },
-              { compare: { operator: '==', left: '#statStep', right: '30', data_type: 'Int' } },
-              { tonr: { instance: '#tonrMix', r: '#statStep <> 30', pt: '#mixTime' } },
-            ],
-          },
-        ],
-      },
-      // wait: LAD R 参数只能是单变量/符号，不能写表达式 '#statStep <> 30'！改用 tempMixReset 变量！
-    ],
-  };
-  return spec;
-}
-
-// Wait: let's write clean temp booleans for timer resets so every atom is a pure #var!
 function buildLiquidMixerClean() {
   const spec = {
     name: 'FB_LiquidMixer_LAD',
     kind: 'FB',
+    title: '反应釜配料混料顺控功能块（LAD）',
+    comment: '实现多步自动配料、防溢流联锁、断点续行搅拌与安全故障锁存复位',
     interface: {
       input: {
         autoMode: 'Bool',
@@ -337,11 +73,14 @@ function buildLiquidMixerClean() {
       },
       temp: {
         tempMixRst: 'Bool',
+        tempDone45: 'Bool',
       },
     },
     networks: [
       // N1: 故障锁存与故障码（1=急停, 2=过载, 3=超温, 4=进料超时）
       {
+        title: '故障锁存与故障代码记录',
+        comment: '急停、搅拌电机过载、超温及进料超时故障锁存',
         rungs: [
           { steps: [{ nc_contact: '#eStopNC' }, { wire: 'w1' }, { set_coil: '#statFault' }] },
           { start: 'w1', end: null, steps: [{ move: { in: '1', out: '#statFaultCode' } }] },
@@ -363,6 +102,8 @@ function buildLiquidMixerClean() {
       },
       // N2: 故障复位（安全回路正常且未按启动时）
       {
+        title: '安全故障复位网络',
+        comment: '仅当急停/过载恢复、温度低于上限且未按启动按钮时允许复位',
         rungs: [
           {
             steps: [
@@ -380,6 +121,7 @@ function buildLiquidMixerClean() {
       },
       // N3: 非自动或故障时步序复位
       {
+        title: '手动或故障时顺控步归零',
         rungs: [
           { steps: [{ nc_contact: '#autoMode' }, { wire: 'w1' }, { move: { in: '0', out: '#statStep' } }] },
           { start: 'powerrail', end: 'w1', steps: [{ contact: '#statFault' }] },
@@ -388,6 +130,7 @@ function buildLiquidMixerClean() {
       },
       // N4: 停止请求锁存（不直接打断当前工艺步）
       {
+        title: '周期末停机请求锁存',
         rungs: [
           {
             steps: [
@@ -400,8 +143,9 @@ function buildLiquidMixerClean() {
           },
         ],
       },
-      // N5: 逆序转移 Step 45 -> 0 或 10
+      // N5: 逆序转移 Step 45 -> 0 或 10（用 tempDone45 解耦清零顺序，避免同周期重进 Step 10）
       {
+        title: '步45排空滴净后回待机或下一批次',
         rungs: [
           {
             steps: [
@@ -410,43 +154,55 @@ function buildLiquidMixerClean() {
               { nc_contact: '#pauseCmd' },
               { compare: { operator: '==', left: '#statStep', right: '45', data_type: 'Int' } },
               { contact: '#tonPostDrain.Q' },
-              { wire: 'wDone45' },
+              { coil: '#tempDone45' },
+            ],
+          },
+          {
+            start: 'powerrail',
+            end: null,
+            steps: [
+              { contact: '#tempDone45' },
+              { nc_contact: '#statStopReq' },
+              { compare: { operator: '>', left: '#batchTarget', right: '0', data_type: 'Int' } },
+              { compare: { operator: '<', left: '#statBatchCount', right: '#batchTarget', data_type: 'Int' } },
+              { move: { in: '10', out: '#statStep' } },
+            ],
+          },
+          {
+            start: 'powerrail',
+            end: null,
+            steps: [
+              { contact: '#tempDone45' },
+              { nc_contact: '#statStopReq' },
+              { compare: { operator: '<=', left: '#batchTarget', right: '0', data_type: 'Int' } },
+              { move: { in: '10', out: '#statStep' } },
+            ],
+          },
+          {
+            start: 'powerrail',
+            end: null,
+            steps: [
+              { contact: '#tempDone45' },
               { contact: '#statStopReq' },
               { wire: 'wStop' },
               { move: { in: '0', out: '#statStep' } },
             ],
           },
           {
-            start: 'wDone45',
+            start: 'powerrail',
             end: 'wStop',
             steps: [
+              { contact: '#tempDone45' },
               { compare: { operator: '>', left: '#batchTarget', right: '0', data_type: 'Int' } },
               { compare: { operator: '>=', left: '#statBatchCount', right: '#batchTarget', data_type: 'Int' } },
             ],
           },
           { start: 'wStop', end: null, steps: [{ reset_coil: '#statStopReq' }] },
-          {
-            start: 'wDone45',
-            end: null,
-            steps: [
-              { nc_contact: '#statStopReq' },
-              { compare: { operator: '<', left: '#statBatchCount', right: '#batchTarget', data_type: 'Int' } },
-              { move: { in: '10', out: '#statStep' } },
-            ],
-          },
-          {
-            start: 'wDone45',
-            end: null,
-            steps: [
-              { nc_contact: '#statStopReq' },
-              { compare: { operator: '<=', left: '#batchTarget', right: '0', data_type: 'Int' } },
-              { move: { in: '10', out: '#statStep' } },
-            ],
-          },
         ],
       },
       // N6: 逆序转移 Step 40 -> 45（计数+1）
       {
+        title: '步40排空完成计批次并转步45',
         rungs: [
           {
             steps: [
@@ -464,6 +220,7 @@ function buildLiquidMixerClean() {
       },
       // N7: 逆序转移 Step 30->40, 20->30, 10->20, 0->10
       {
+        title: '逆序主顺控步转移（30/20/10/0）',
         rungs: [
           {
             steps: [
@@ -519,6 +276,7 @@ function buildLiquidMixerClean() {
       },
       // N8: 搅拌保持定时器 TONR（Step 30 以外或故障时复位，暂停时保持）
       {
+        title: '搅拌保持定时器 TONR（暂停断点续行）',
         rungs: [
           {
             steps: [
@@ -544,6 +302,7 @@ function buildLiquidMixerClean() {
       },
       // N9: 进料超时定时器 & 排空滴净延时定时器
       {
+        title: '进料超时与排空滴净延时定时器',
         rungs: [
           {
             steps: [
@@ -580,6 +339,7 @@ function buildLiquidMixerClean() {
       },
       // N10: 批次计数清零与满批信号
       {
+        title: '批次计数清零与满批指示',
         rungs: [
           { steps: [{ contact: '#clearCount' }, { move: { in: '0', out: '#statBatchCount' } }] },
           {
@@ -593,8 +353,10 @@ function buildLiquidMixerClean() {
           },
         ],
       },
-      // N11: 执行机构输出（valveA, valveB, drainValve, mixerMotor, heaterOn）
+      // N11: 执行机构输出（valveA, valveB, drainValve, mixerMotor, heaterOn，含防溢流硬联锁）
       {
+        title: '执行机构输出与高液位防溢流硬联锁',
+        comment: '自动进料步10/20与手动加料均串联常闭高液位触点 I_Contact(#levelHigh) 防溢流',
         rungs: [
           {
             steps: [
@@ -604,6 +366,7 @@ function buildLiquidMixerClean() {
               { contact: '#autoMode' },
               { nc_contact: '#pauseCmd' },
               { compare: { operator: '==', left: '#statStep', right: '10', data_type: 'Int' } },
+              { nc_contact: '#levelHigh' },
               { wire: 'wVa' },
               { coil: '#valveA' },
             ],
@@ -616,6 +379,7 @@ function buildLiquidMixerClean() {
               { contact: '#autoMode' },
               { nc_contact: '#pauseCmd' },
               { compare: { operator: '==', left: '#statStep', right: '20', data_type: 'Int' } },
+              { nc_contact: '#levelHigh' },
               { wire: 'wVb' },
               { coil: '#valveB' },
             ],
@@ -673,6 +437,7 @@ function buildLiquidMixerClean() {
       },
       // N12: 状态与数值输出映射
       {
+        title: '运行状态与诊断输出映射',
         rungs: [
           {
             steps: [
@@ -792,6 +557,15 @@ function buildLiquidMixerClean() {
           { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, autoMode: false, manValveA: true, levelHigh: true }, expectedOutputs: { valveA: false } },
         ],
       },
+      {
+        caseId: 'TC08_AUTO_FILL_OVERFLOW_INTERLOCK_MED_SENSOR_FAIL',
+        steps: [
+          { step: 1, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, startCmd: true }, expectedOutputs: { stepNo: 10, valveA: true, valveB: false, running: true } },
+          { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, levelLow: true, levelMed: false, levelHigh: true }, expectedOutputs: { stepNo: 10, valveA: false, valveB: false } },
+          { step: 3, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, levelLow: true, levelMed: true, levelHigh: false }, expectedOutputs: { stepNo: 20, valveA: false, valveB: true } },
+          { step: 4, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, levelLow: true, levelMed: true, levelHigh: true }, expectedOutputs: { stepNo: 30, valveB: false, mixerMotor: true } },
+        ],
+      },
     ],
   };
 
@@ -802,6 +576,8 @@ function buildMultiStationSort() {
   const spec = {
     name: 'FB_MultiStationSort_LAD',
     kind: 'FB',
+    title: '多工位输送分拣顺控功能块（LAD）',
+    comment: '实现双高度测高分选、双工位气缸限位检测、防闪烁故障复位及分通道计数',
     interface: {
       input: {
         autoMode: 'Bool',
@@ -855,27 +631,33 @@ function buildMultiStationSort() {
       temp: {
         tempTotal: 'Int',
         tempDoneCycle: 'Bool',
+        tempDualLimConflict: 'Bool',
       },
     },
     networks: [
       // N1: 故障锁存（1=急停, 2=气压不足, 3=传送带过载, 4=气缸双限位冲突, 5=气缸动作超时）
       {
+        title: '故障检测与故障代码锁存',
+        comment: '检测急停、气压不足、过载、A/B气缸双限位同时触发冲突及气缸超时',
         rungs: [
-          { steps: [{ nc_contact: '#eStopNC' }, { wire: 'w1' }, { set_coil: '#statFault' }] },
+          { steps: [{ contact: '#pushAExtLim' }, { contact: '#pushARetLim' }, { wire: 'wDualLim' }, { coil: '#tempDualLimConflict' }] },
+          { start: 'powerrail', end: 'wDualLim', steps: [{ contact: '#pushBExtLim' }, { contact: '#pushBRetLim' }] },
+          { start: 'powerrail', end: null, steps: [{ nc_contact: '#eStopNC' }, { wire: 'w1' }, { set_coil: '#statFault' }] },
           { start: 'w1', end: null, steps: [{ move: { in: '1', out: '#statFaultCode' } }] },
           { start: 'powerrail', end: null, steps: [{ nc_contact: '#airPressureOk' }, { wire: 'w2' }, { set_coil: '#statFault' }] },
           { start: 'w2', end: null, steps: [{ move: { in: '2', out: '#statFaultCode' } }] },
           { start: 'powerrail', end: null, steps: [{ nc_contact: '#conveyorOverloadNC' }, { wire: 'w3' }, { set_coil: '#statFault' }] },
           { start: 'w3', end: null, steps: [{ move: { in: '3', out: '#statFaultCode' } }] },
-          { start: 'powerrail', end: null, steps: [{ contact: '#pushAExtLim' }, { contact: '#pushARetLim' }, { wire: 'w4' }, { set_coil: '#statFault' }] },
-          { start: 'powerrail', end: 'w4', steps: [{ contact: '#pushBExtLim' }, { contact: '#pushBRetLim' }] },
+          { start: 'powerrail', end: null, steps: [{ contact: '#tempDualLimConflict' }, { wire: 'w4' }, { set_coil: '#statFault' }] },
           { start: 'w4', end: null, steps: [{ move: { in: '4', out: '#statFaultCode' } }] },
           { start: 'powerrail', end: null, steps: [{ contact: '#tonPushTimeout.Q' }, { wire: 'w5' }, { set_coil: '#statFault' }] },
           { start: 'w5', end: null, steps: [{ move: { in: '5', out: '#statFaultCode' } }] },
         ],
       },
-      // N2: 故障复位
+      // N2: 故障复位（安全回路正常、无气缸双限位冲突且未按启动时）
       {
+        title: '安全故障复位与双限位防闪烁门控',
+        comment: '串联 I_Contact(#tempDualLimConflict) 防止气缸限位卡死时复位闪烁抖动',
         rungs: [
           {
             steps: [
@@ -883,6 +665,7 @@ function buildMultiStationSort() {
               { contact: '#eStopNC' },
               { contact: '#airPressureOk' },
               { contact: '#conveyorOverloadNC' },
+              { nc_contact: '#tempDualLimConflict' },
               { nc_contact: '#startCmd' },
               { wire: 'wOk' },
               { reset_coil: '#statFault' },
@@ -893,6 +676,7 @@ function buildMultiStationSort() {
       },
       // N3: 手动或故障时归零
       {
+        title: '手动或故障时顺控步归零',
         rungs: [
           { steps: [{ nc_contact: '#autoMode' }, { wire: 'w1' }, { move: { in: '0', out: '#statStep' } }] },
           { start: 'powerrail', end: 'w1', steps: [{ contact: '#statFault' }] },
@@ -901,6 +685,7 @@ function buildMultiStationSort() {
       },
       // N4: 周期末停止请求锁存
       {
+        title: '周期末停止请求锁存',
         rungs: [
           {
             steps: [
@@ -915,6 +700,7 @@ function buildMultiStationSort() {
       },
       // N5: 逆序转移 Step 22 (A退回原位 -> 计数并结束本件) & Step 32 (B退回原位 -> 计数并结束本件)
       {
+        title: '气缸退回原位计数（PBox 沿检测）',
         rungs: [
           { steps: [{ contact: '#autoMode' }, { wire: 'wClrDone' }, { reset_coil: '#tempDoneCycle' }] },
           { start: 'powerrail', end: 'wClrDone', steps: [{ nc_contact: '#autoMode' }] },
@@ -952,6 +738,7 @@ function buildMultiStationSort() {
       },
       // N6: 计算总计并决定结束本件后回 Idle(0) 还是等下一件(10)
       {
+        title: '批次总数判断与步序回环/停机切换',
         rungs: [
           { steps: [{ add: { data_type: 'Int', in1: '#statCountA', in2: '#statCountB', out: '#tempTotal' } }] },
           {
@@ -996,6 +783,7 @@ function buildMultiStationSort() {
       },
       // N7: 逆序转移 21->22, 20->21, 31->32, 30->31, 10->20/30, 0->10
       {
+        title: '逆序主顺控步转移（A/B分拣通道）',
         rungs: [
           {
             steps: [
@@ -1064,6 +852,7 @@ function buildMultiStationSort() {
       },
       // N8: 气缸动作卡阻超时定时器 TON
       {
+        title: '气缸伸出/退回卡阻超时监视定时器',
         rungs: [
           {
             steps: [
@@ -1083,6 +872,7 @@ function buildMultiStationSort() {
       },
       // N9: 计数清零与满批信号
       {
+        title: '分拣计数清零与满批输出',
         rungs: [
           { steps: [{ contact: '#clearCount' }, { wire: 'wClr' }, { move: { in: '0', out: '#statCountA' } }] },
           { start: 'wClr', end: null, steps: [{ move: { in: '0', out: '#statCountB' } }] },
@@ -1100,6 +890,7 @@ function buildMultiStationSort() {
       },
       // N10: 物理输出（输送带、推杆A、推杆B）
       {
+        title: '输送带与推杆气缸安全输出控制',
         rungs: [
           {
             steps: [
@@ -1156,6 +947,7 @@ function buildMultiStationSort() {
       },
       // N11: 状态映射输出
       {
+        title: '运行状态与分通道计数输出映射',
         rungs: [
           {
             steps: [
@@ -1271,6 +1063,15 @@ function buildMultiStationSort() {
           { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, autoMode: false, manConveyor: true, manPushA: true, eStopNC: false }, expectedOutputs: { conveyorRun: false, pushACmd: false, faultActive: true, faultCode: 1 } },
         ],
       },
+      {
+        caseId: 'TC08_DUAL_LIMIT_STUCK_RESET_BLOCKED',
+        steps: [
+          { step: 1, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, pushAExtLim: true, pushARetLim: true }, expectedOutputs: { faultActive: true, faultCode: 4, conveyorRun: false, pushACmd: false } },
+          { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, pushAExtLim: true, pushARetLim: true, faultReset: true }, expectedOutputs: { faultActive: true, faultCode: 4, conveyorRun: false, pushACmd: false } },
+          { step: 3, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, pushAExtLim: false, pushARetLim: true, pushBExtLim: true, pushBRetLim: true, faultReset: true }, expectedOutputs: { faultActive: true, faultCode: 4 } },
+          { step: 4, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, pushAExtLim: false, pushARetLim: true, pushBExtLim: false, pushBRetLim: true, faultReset: true }, expectedOutputs: { faultActive: false, faultCode: 0 } },
+        ],
+      },
     ],
   };
 
@@ -1281,6 +1082,8 @@ function buildDualPumpControl() {
   const spec = {
     name: 'FB_DualPumpControl_LAD',
     kind: 'FB',
+    title: '双泵恒压轮换供水控制功能块（LAD）',
+    comment: '实现4-20mA模拟量定标、零漂钳位、欠量程断线与参数合法性保护、干转防抖及主备切换',
     interface: {
       input: {
         autoMode: 'Bool',
@@ -1329,8 +1132,10 @@ function buildDualPumpControl() {
       },
     },
     networks: [
-      // N1: 模拟量定标 (0..27648 -> 0.0..10.0 bar) 与断线/超量程检测
+      // N1: 模拟量定标 (0..27648 -> 0.0..10.0 bar，负向零漂钳位为 0.0) 与工程欠量程断线(< -4864)/超量程(> 30000)检测
       {
+        title: '模拟量压力定标、零漂钳位与断线检测',
+        comment: '4-20mA 断线阈值采用工程欠量程 < -4864，0 附近微小负零漂钳位为 0.0 bar 不误报故障',
         rungs: [
           {
             steps: [
@@ -1341,27 +1146,24 @@ function buildDualPumpControl() {
           {
             start: 'powerrail',
             end: null,
-            steps: [{ compare: { operator: '<', left: '#rawPressure', right: '0', data_type: 'Int' } }, { wire: 'wBadAi' }, { set_coil: '#statSensorFault' }],
+            steps: [{ compare: { operator: '<', left: '#tempPress', right: '0.0', data_type: 'Real' } }, { move: { in: '0.0', out: '#tempPress' } }],
+          },
+          {
+            start: 'powerrail',
+            end: null,
+            steps: [{ compare: { operator: '<', left: '#rawPressure', right: '-4864', data_type: 'Int' } }, { wire: 'wBadAi' }, { set_coil: '#statSensorFault' }],
           },
           {
             start: 'powerrail',
             end: 'wBadAi',
             steps: [{ compare: { operator: '>', left: '#rawPressure', right: '30000', data_type: 'Int' } }],
           },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [{ nc_contact: '#statSensorFault' }, { move: { in: '#tempPress', out: '#pressureBar' } }],
-          },
-          {
-            start: 'powerrail',
-            end: null,
-            steps: [{ contact: '#statSensorFault' }, { move: { in: '0.0', out: '#pressureBar' } }],
-          },
         ],
       },
-      // N2: 缺水防抖延时与故障锁存（1=急停, 2=传感器异常, 3=干转缺水, 4=双泵全过载）
+      // N2: 缺水防抖延时与故障锁存（1=急停, 2=传感器异常, 3=干转缺水, 4=双泵全过载, 5=高低压参数非法）
       {
+        title: '缺水防抖、参数保护与故障锁存',
+        comment: '锁存急停(1)、传感器断线/超限(2)、干转(3)、双泵过载(4)及 lowPressBar >= highPressBar(5)',
         rungs: [
           {
             steps: [
@@ -1395,18 +1197,26 @@ function buildDualPumpControl() {
             steps: [{ nc_contact: '#pump1OverloadNC' }, { nc_contact: '#pump2OverloadNC' }, { wire: 'wF4' }, { set_coil: '#statFault' }],
           },
           { start: 'wF4', end: null, steps: [{ move: { in: '4', out: '#statFaultCode' } }] },
+          {
+            start: 'powerrail',
+            end: null,
+            steps: [{ compare: { operator: '>=', left: '#lowPressBar', right: '#highPressBar', data_type: 'Real' } }, { wire: 'wF5' }, { set_coil: '#statFault' }],
+          },
+          { start: 'wF5', end: null, steps: [{ move: { in: '5', out: '#statFaultCode' } }] },
         ],
       },
-      // N3: 故障复位
+      // N3: 故障复位（急停/水位/量程/参数合法且至少一泵未过载）
       {
+        title: '安全故障复位网络',
         rungs: [
           {
             steps: [
               { contact: '#faultReset' },
               { contact: '#eStopNC' },
               { contact: '#waterLevelOk' },
-              { compare: { operator: '>=', left: '#rawPressure', right: '0', data_type: 'Int' } },
+              { compare: { operator: '>=', left: '#rawPressure', right: '-4864', data_type: 'Int' } },
               { compare: { operator: '<=', left: '#rawPressure', right: '30000', data_type: 'Int' } },
+              { compare: { operator: '<', left: '#lowPressBar', right: '#highPressBar', data_type: 'Real' } },
               { wire: 'wRstSafe' },
               { contact: '#pump1OverloadNC' },
               { wire: 'wPumpOk' },
@@ -1421,6 +1231,7 @@ function buildDualPumpControl() {
       },
       // N4: 自动系统起保停与安全切断
       {
+        title: '自动系统起保停与安全切断',
         rungs: [
           {
             steps: [
@@ -1443,6 +1254,7 @@ function buildDualPumpControl() {
       },
       // N5: 滞回压力需求判断与满压轮换（用 tempOldDuty 防止同周期二次翻转）
       {
+        title: '滞回压力需求判断与满压主备轮换',
         rungs: [
           {
             steps: [
@@ -1487,6 +1299,7 @@ function buildDualPumpControl() {
       },
       // N6: 主泵过载自动切备泵 + 切换冷却死区 TON
       {
+        title: '主泵过载切备泵与死区冷却定时',
         rungs: [
           {
             steps: [
@@ -1527,6 +1340,7 @@ function buildDualPumpControl() {
       },
       // N7: 泵物理输出（自动主用+需求+无死区，或手动点动；均受急停/故障/过载保护）
       {
+        title: '1号/2号水泵安全输出控制',
         rungs: [
           {
             steps: [
@@ -1561,10 +1375,13 @@ function buildDualPumpControl() {
           { start: 'wP2Safe', end: 'wP2', steps: [{ nc_contact: '#autoMode' }, { contact: '#manPump2' }] },
         ],
       },
-      // N8: 状态与诊断输出
+      // N8: 状态与诊断输出（含在 N3 故障复位后更新 pressureBar）
       {
+        title: '运行状态与诊断输出映射',
         rungs: [
-          { steps: [{ contact: '#statAutoRun' }, { nc_contact: '#statFault' }, { coil: '#systemRunning' }] },
+          { steps: [{ nc_contact: '#statSensorFault' }, { move: { in: '#tempPress', out: '#pressureBar' } }] },
+          { start: 'powerrail', end: null, steps: [{ contact: '#statSensorFault' }, { move: { in: '0.0', out: '#pressureBar' } }] },
+          { start: 'powerrail', end: null, steps: [{ contact: '#statAutoRun' }, { nc_contact: '#statFault' }, { coil: '#systemRunning' }] },
           { start: 'powerrail', end: null, steps: [{ contact: '#statFault' }, { coil: '#faultActive' }] },
           { start: 'powerrail', end: null, steps: [{ contact: '#statSensorFault' }, { coil: '#sensorFault' }] },
           { start: 'powerrail', end: null, steps: [{ contact: '#statDryRunFault' }, { coil: '#dryRunFault' }] },
@@ -1627,9 +1444,10 @@ function buildDualPumpControl() {
         caseId: 'TC04_SENSOR_WIRE_BREAK_AND_OVERRANGE',
         steps: [
           { step: 1, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, startCmd: true, rawPressure: 5530 }, expectedOutputs: { pump1Run: true } },
-          { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: -50 }, expectedOutputs: { sensorFault: true, faultActive: true, faultCode: 2, pressureBar: 0.0, pump1Run: false } },
-          { step: 3, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: 13824, faultReset: true }, expectedOutputs: { sensorFault: false, faultActive: false, faultCode: 0, pressureBar: 5.0 } },
-          { step: 4, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: 31000 }, expectedOutputs: { sensorFault: true, faultActive: true, faultCode: 2 } },
+          { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: -50 }, expectedOutputs: { sensorFault: false, faultActive: false, faultCode: 0, pressureBar: 0.0, pump1Run: true } },
+          { step: 3, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: -5000 }, expectedOutputs: { sensorFault: true, faultActive: true, faultCode: 2, pressureBar: 0.0, pump1Run: false } },
+          { step: 4, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: 13824, faultReset: true }, expectedOutputs: { sensorFault: false, faultActive: false, faultCode: 0, pressureBar: 5.0 } },
+          { step: 5, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: 31000 }, expectedOutputs: { sensorFault: true, faultActive: true, faultCode: 2 } },
         ],
       },
       {
@@ -1654,6 +1472,15 @@ function buildDualPumpControl() {
         steps: [
           { step: 1, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, autoMode: false, manPump1: false, manPump2: true }, expectedOutputs: { pump1Run: false, pump2Run: true } },
           { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, autoMode: false, manPump1: true, manPump2: true, pump1OverloadNC: false }, expectedOutputs: { pump1Run: false, pump2Run: true } },
+        ],
+      },
+      {
+        caseId: 'TC08_INVALID_PRESSURE_PARAM_PROTECTION',
+        steps: [
+          { step: 1, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, startCmd: true, rawPressure: 5530, lowPressBar: 3.0, highPressBar: 6.0 }, expectedOutputs: { systemRunning: true, pump1Run: true, faultActive: false } },
+          { step: 2, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: 5530, lowPressBar: 6.0, highPressBar: 6.0 }, expectedOutputs: { faultActive: true, faultCode: 5, systemRunning: false, pump1Run: false, pump2Run: false } },
+          { step: 3, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: 5530, lowPressBar: 7.0, highPressBar: 4.0, faultReset: true }, expectedOutputs: { faultActive: true, faultCode: 5, pump1Run: false } },
+          { step: 4, scanCycleOrDuration: '1 scan cycle', inputs: { ...baseIn, rawPressure: 13824, lowPressBar: 3.0, highPressBar: 6.0, faultReset: true }, expectedOutputs: { faultActive: false, faultCode: 0, pressureBar: 5.0 } },
         ],
       },
     ],

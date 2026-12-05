@@ -78,7 +78,7 @@ V20 工程在网关 D 上**默认路由到 B**，所以不能把 A 的策略当�
 
 1. **V20 vs V21 块头与 `.s7res` 分水岭（重要实测）**：
    - **TIA V20 块头必须写 `S7_Language := "LAD";`**（写 `S7_PreferredLanguage := "LAD"` 会报 `Import failed. Block Language is not defined`）；V21 才用 `S7_PreferredLanguage`。
-   - **TIA V20 `.s7res` 仅支持空占位 `<root />`**——实测 V20 导入 YAML `MultiLingualTexts:` 会报 `The resource file contains corrupted data or format might be invalid`（V21 才用 YAML `.s7res`）。同时 V20 `.s7dcl` 正文不支持 `//` 注释及混合 `{ S7_Language := "SCL" }` 网络。如需中文网络标题/注释且目标是 V20，请用 SimaticML XML；网关 `d_write_block(format:'lad-spec')` 在 V20 下会自动降级标题为 `<root />` 并给出提示。
+   - **TIA V20 `.s7res` 仅支持空占位 `<root />`**——实测 V20 导入 YAML `MultiLingualTexts:` 会报 `The resource file contains corrupted data or format might be invalid`（V21 才用 YAML `.s7res`）。同时 V20 `.s7dcl` 正文不支持 `//` 注释及混合 `{ S7_Language := "SCL" }` 网络。如需在 V20 上保留块/网络中文标题与注释，网关 `d_write_block(format:'lad-spec')` 默认启用 `inject_v20_titles: true`：**先导入 `.s7dcl` + `<root />` →（必要时预编译）`ExportBlock` 导出 SimaticML XML → 按工程实际激活语言自动注入 `MultilingualText(Title/Comment)` → `ImportBlock` 回导（并可配合 `transactional: true` 跑编译门与自动回滚）**，已真机验证 `0E/0W` 且回导可读回完整中文标题（传入 `inject_v20_titles: false` 可关闭回填）。
 2. **`S7_NetworkTitle` / `S7_BlockTitle` 绝对不能直接内联中文**——会导致**静默导入 0 个块**（不报错，但什么都没进去）。V21 下标题中文必须放进 `.s7res` 的 `MLC_*` 引用。`[B: McpGuides.cs:57]`
 3. **每个 NETWORK 前面必须紧跟一行 pragma**：`{ S7_Language := "LAD" }`（或 V21 下的 `"SCL"`），漏掉必报语法错误。`[B: McpGuides.cs:108]`
 4. **V20 真机验证通过的 `.s7dcl` LAD 指令名与模板语法**（与 V21 差异极大）：
@@ -221,7 +221,7 @@ END_RUNG wire#w1
 > **两条防崩红线**（网关 D `d_write_block` 已内置静态拦截）：
 > 1. **禁止自反馈并联支路（`start == end` 或未定义 `wire#`）**：如支路从 `wire#w1` 起又汇回 `wire#w1`，TIA 的 `LADSimpleAutoFormatter` 会对空栈 `Pop()` 抛 `InvalidOperationException` 直接让整个博途崩溃。
 > 2. **禁止 `%M0.0` / `%I0.0` 等绝对地址**：SIMATIC SD 导入只接受 PLC 变量表符号（`"启动"`）或局部变量 `#Var`，填绝对地址会导致静默导入 0 个块。
-> 3. **网关 D 现已在 B 上原生支持 `format:'lad-spec'`**：传入结构化 LAD JSON 时，网关会先做静态防崩校验，再自动编译成 `.s7dcl` + `<root />` `.s7res` 并走 `ImportFromDocuments`。
+> 3. **网关 D 现已在 B 上原生支持 `format:'lad-spec'`**：传入结构化 LAD JSON 时，网关会先做静态防崩校验，再自动编译成 `.s7dcl` + `<root />` `.s7res` 并走 `ImportFromDocuments`；当目标为 V20 且规格含中文 `title`/`comment` 时，默认（`inject_v20_titles: true`）自动接力 `ExportBlock → SimaticML MultilingualText 注入 → ImportBlock 回导`，解决 V20 `.s7dcl` 丢网络中文标题痛点。
 
 #### 可直接改的最小模板（实测：导入成功 + 编译 0 错）
 
@@ -518,7 +518,7 @@ Openness 对 CPU「防护与安全」页面仅暴露有限动态属性（不得�
 >
 > - **`d_diag` 在线与 PLC Web API 扩展**：传 `plc_ip`（仅 S7-1500 / S7-1200 G2 支持，经典 G1 `1214C` 不含 Web API）时，除 `Plc.ReadOperatingMode` 与 `DiagnosticBuffer.Browse` 外，还可传 `read_vars`（`PlcProgram.Read` 按符号直读优化 DB 变量）、`browse_var`（`PlcProgram.Browse`）与 `include_alarms: true`（`Alarms.Browse`）。
 - **人工介入与 `OUTCOME_UNKNOWN` 中断原则**：任意工具返回 `needs_user_action=true` 时（证书信任、机密组态密码、Openness 授权、网卡别名错误、TIA 忙弹窗、`rc=20` 改 IP 等），立即停止自动重试并原样向用户展示 `user_action.steps`，等用户确认后再重试一次；若写操作返回 `outcome_unknown: true, retry_prohibited: true`（超时/通信中断），严禁自动重试，必须先用 `d_status` / `d_tree` / `d_read_block` 核实工程现状。
-- **B `v2.7.11` 能力更新**：已支持 `--read-only` / `TIA_MCP_READ_ONLY=1`、软件单元块/UDT/变量表（`GetPlcTagTables` / `GetPlcTags(softwareUnit)` / `ExportBlocks(softwareUnit)`）、DB 成员递归交叉引用、`GetTypeInfo(includeMembers=true)` 及结构化 `ERROR_CONTEXT` / `meta.failures`。
+- **B `v2.7.11` 能力更新**：已支持 `--read-only` / `TIA_MCP_READ_ONLY=1`、软件单元块/UDT/变量表（`GetPlcTagTables` / `GetPlcTags(softwareUnit)` / `ExportBlocks(softwareUnit)`）、DB 成员递归交叉引用、`GetTypeInfo(includeMembers=true)`、结构化 `ERROR_CONTEXT` / `meta.failures`，以及前移合入的 PLCSIM V20 闭环能力（`CreateProject(supportSimulation: true)` / `SetProjectSimulationSupport`、`SetPlcProtection`、`SetDeviceIpAddress`、`SetOnlinePlcMasterSecret`、`DownloadToPlc(downloadMode: 'hardware_and_software')`）。
 > - **Windows Low 完整性级别闪退（`0x80131515` / `0xE0434352`）**：交付目录若被安全软件/下载标记为 `Low Mandatory Level`，.NET 会拒绝加载 Openness DLL。用 `d_doctor` 的 `integrity-level` 项可检出；修复命令：`icacls "<交付包目录>" /grant "$env:USERNAME:(OI)(CI)F" /T /C` 与 `icacls "<交付包目录>" /setintegritylevel "(OI)(CI)Medium" /T /C`。
 
 ## 10. 不要做的事

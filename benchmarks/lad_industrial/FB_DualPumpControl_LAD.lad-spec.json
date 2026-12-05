@@ -1,6 +1,8 @@
 {
   "name": "FB_DualPumpControl_LAD",
   "kind": "FB",
+  "title": "双泵恒压轮换供水控制功能块（LAD）",
+  "comment": "实现4-20mA模拟量定标、零漂钳位、欠量程断线与参数合法性保护、干转防抖及主备切换",
   "interface": {
     "input": {
       "autoMode": "Bool",
@@ -74,6 +76,8 @@
   },
   "networks": [
     {
+      "title": "模拟量压力定标、零漂钳位与断线检测",
+      "comment": "4-20mA 断线阈值采用工程欠量程 < -4864，0 附近微小负零漂钳位为 0.0 bar 不误报故障",
       "rungs": [
         {
           "steps": [
@@ -106,8 +110,28 @@
             {
               "compare": {
                 "operator": "<",
+                "left": "#tempPress",
+                "right": "0.0",
+                "data_type": "Real"
+              }
+            },
+            {
+              "move": {
+                "in": "0.0",
+                "out": "#tempPress"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "<",
                 "left": "#rawPressure",
-                "right": "0",
+                "right": "-4864",
                 "data_type": "Int"
               }
             },
@@ -132,40 +156,12 @@
               }
             }
           ]
-        },
-        {
-          "start": "powerrail",
-          "end": null,
-          "steps": [
-            {
-              "nc_contact": "#statSensorFault"
-            },
-            {
-              "move": {
-                "in": "#tempPress",
-                "out": "#pressureBar"
-              }
-            }
-          ]
-        },
-        {
-          "start": "powerrail",
-          "end": null,
-          "steps": [
-            {
-              "contact": "#statSensorFault"
-            },
-            {
-              "move": {
-                "in": "0.0",
-                "out": "#pressureBar"
-              }
-            }
-          ]
         }
       ]
     },
     {
+      "title": "缺水防抖、参数保护与故障锁存",
+      "comment": "锁存急停(1)、传感器断线/超限(2)、干转(3)、双泵过载(4)及 lowPressBar >= highPressBar(5)",
       "rungs": [
         {
           "steps": [
@@ -296,10 +292,43 @@
               }
             }
           ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": ">=",
+                "left": "#lowPressBar",
+                "right": "#highPressBar",
+                "data_type": "Real"
+              }
+            },
+            {
+              "wire": "wF5"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "wF5",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "5",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
         }
       ]
     },
     {
+      "title": "安全故障复位网络",
       "rungs": [
         {
           "steps": [
@@ -316,7 +345,7 @@
               "compare": {
                 "operator": ">=",
                 "left": "#rawPressure",
-                "right": "0",
+                "right": "-4864",
                 "data_type": "Int"
               }
             },
@@ -326,6 +355,14 @@
                 "left": "#rawPressure",
                 "right": "30000",
                 "data_type": "Int"
+              }
+            },
+            {
+              "compare": {
+                "operator": "<",
+                "left": "#lowPressBar",
+                "right": "#highPressBar",
+                "data_type": "Real"
               }
             },
             {
@@ -384,6 +421,7 @@
       ]
     },
     {
+      "title": "自动系统起保停与安全切断",
       "rungs": [
         {
           "steps": [
@@ -443,6 +481,7 @@
       ]
     },
     {
+      "title": "滞回压力需求判断与满压主备轮换",
       "rungs": [
         {
           "steps": [
@@ -555,6 +594,7 @@
       ]
     },
     {
+      "title": "主泵过载切备泵与死区冷却定时",
       "rungs": [
         {
           "steps": [
@@ -663,6 +703,7 @@
       ]
     },
     {
+      "title": "1号/2号水泵安全输出控制",
       "rungs": [
         {
           "steps": [
@@ -768,8 +809,39 @@
       ]
     },
     {
+      "title": "运行状态与诊断输出映射",
       "rungs": [
         {
+          "steps": [
+            {
+              "nc_contact": "#statSensorFault"
+            },
+            {
+              "move": {
+                "in": "#tempPress",
+                "out": "#pressureBar"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statSensorFault"
+            },
+            {
+              "move": {
+                "in": "0.0",
+                "out": "#pressureBar"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
           "steps": [
             {
               "contact": "#statAutoRun"
