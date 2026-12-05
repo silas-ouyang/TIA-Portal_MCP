@@ -116,6 +116,8 @@ const {
   decodeSimaticMl,
   selectSiemensCpu,
   validateProjectSpec,
+  validateIoExcel,
+  planStationFromIo,
   handleAnalyze,
 } = require('./lib/analyzer');
 
@@ -563,17 +565,19 @@ function buildTools(cfg = config, opts = {}) {
         'decode_xml（将 SimaticML LAD/FBD FlgNet XML 折叠解码为带 UId 溯源的可读伪 SCL）；' +
         'cpu_select（S7-1200/1500 CPU 离线选型与 MLFB TypeIdentifier）；' +
         'validate_spec（工程 JSON 规格校验与 G5 F-Safety 安全门控）；' +
-        'preview_lad（将 .s7dcl 或 lad-spec 离线渲染为可读 ASCII 梯形图预览）。',
+        'preview_lad（将 .s7dcl 或 lad-spec 离线渲染为可读 ASCII 梯形图预览）；' +
+        'validate_io_excel（解析并强校验 Excel .xlsx/.csv I/O 点表：地址冲突/越界、类型宽度、急停/过载 NC 安全极性拦截）；' +
+        'plan_station（校验通过后一键生成 S7-1500 整站工程蓝图：分组变量表 + 黄金UDT/FB + DB + V20 LAD + OB1 + WinCC Unified 报警表 + PLCSIM 验收脚本）。',
       inputSchema: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['audit', 'db_layout', 'impact', 'decode_xml', 'cpu_select', 'validate_spec', 'preview_lad'],
+            enum: ['audit', 'db_layout', 'impact', 'decode_xml', 'cpu_select', 'validate_spec', 'preview_lad', 'validate_io_excel', 'plan_station'],
             description: '分析动作',
           },
           content: { type: 'string', description: '源码/XML/Spec JSON 文本（audit / db_layout / decode_xml / validate_spec）' },
-          file_path: { type: 'string', description: '单个文件或目录绝对路径（audit / impact / decode_xml）' },
+          file_path: { type: 'string', description: '单个文件或目录绝对路径（audit / impact / decode_xml / validate_io_excel / plan_station）' },
           dir: { type: 'string', description: '待扫描的导出目录路径（audit / impact）' },
           files: {
             type: 'array',
@@ -596,9 +600,16 @@ function buildTools(cfg = config, opts = {}) {
           pn_ports: { type: 'integer', description: 'cpu_select 最少 PROFINET 接口数' },
           memory_kb: { type: 'integer', description: 'cpu_select 最小工作内存 KB' },
           web_api: { type: 'boolean', description: 'cpu_select 是否要求支持 PLC Web API /api/jsonrpc' },
-          compact: { type: 'boolean', description: 'cpu_select 是否优先紧凑型 S7-1200' },
+          compact: { type: 'boolean', description: 'cpu_select 优先紧凑型 S7-1200；或 plan_station 精简返回省略大块源码' },
           spec: { type: 'object', description: 'validate_spec 待校验的工程 JSON 对象' },
           spec_path: { type: 'string', description: 'validate_spec 待校验的 JSON 文件路径' },
+          rows: { type: 'array', description: 'validate_io_excel / plan_station 内联 I/O 行数组（替代 file_path）' },
+          process_spec: { type: ['object', 'string'], description: 'plan_station 工艺描述 JSON 对象或字符串' },
+          process_path: { type: 'string', description: 'plan_station 工艺描述 JSON 文件路径' },
+          out_dir: { type: 'string', description: 'plan_station 可选输出目录（落盘变量表/UDT/DB/LAD/SCL/报警表/PLCSIM验收脚本）' },
+          strict_safety_polarity: { type: 'boolean', description: 'validate_io_excel / plan_station 是否强拦截未标注 NC 的急停/安全门/过载（默认 true）' },
+          max_io_byte: { type: 'integer', description: 'validate_io_excel 可选 I/Q 字节上限（默认 32768）' },
+          max_memory_byte: { type: 'integer', description: 'validate_io_excel 可选 M 字节上限（默认 16384）' },
         },
         required: ['action'],
         additionalProperties: false,
@@ -1316,6 +1327,8 @@ if (require.main === module) {
     decodeSimaticMl,
     selectSiemensCpu,
     validateProjectSpec,
+    validateIoExcel,
+    planStationFromIo,
     handleAnalyze,
   };
 }

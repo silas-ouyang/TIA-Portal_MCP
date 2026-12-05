@@ -2368,6 +2368,262 @@ function makeGatewayClient(tag, extraEnv) {
 
       return 'V20 SimaticML MultilingualText injection & round-trip verified';
     });
+
+    await runTest('xlsx_io.js: OOXML .xlsx 读写往返 + 模糊表头/封面页跳过 + 14类前置防呆拦截', async () => {
+      const xlsxIo = require('./lib/xlsx_io');
+      const testXlsx = path.join(workDir, 'test_roundtrip.xlsx');
+
+      // 1) Round-trip OOXML .xlsx write -> read with cover sheet & fuzzy Chinese headers
+      xlsxIo.writeXlsxWorkbook(testXlsx, [
+        { name: '说明封面', rows: [['项目说明：本页无表头应自动跳过'], ['备注信息']] },
+        {
+          name: '点表页',
+          rows: [
+            ['标题行：产线点表', '', '', '', '', '', ''],
+            ['位号', '通道地址', '类型', '信号分类', '工位', '安全极性', '工艺说明'],
+            ['急停通道1_NC', '%I0.0', 'Bool', 'DI', 'ESTOP', 'NC', '急停1常闭'],
+            ['急停通道2_NC', 'I0.1', 'Bool', 'DI', 'ESTOP', '常闭', '缺省%应自动补齐并给warning'],
+            ['M1_正转接触器', '%Q0.0', 'Bool', 'DO', 'M01', 'NO', '电机1正转'],
+            ['M1_热继过载_NC', '%I0.2', 'Bool', 'DI', 'M01', 'NC', '电机1热继常闭'],
+            ['AI1_压力', '%IW64', 'Int', 'AI', 'AI01', '', '0..27648'],
+          ],
+        },
+      ]);
+      const wb = xlsxIo.readXlsxWorkbook(testXlsx);
+      assert.strictEqual(wb.sheets.length, 2);
+      const okCheck = xlsxIo.validateIoExcel({ file_path: testXlsx });
+      assert.strictEqual(okCheck.valid, true);
+      assert.strictEqual(okCheck.errorCount, 0);
+      assert.strictEqual(okCheck.warningCount, 1); // I0.1 missing % normalized with warning
+      assert.deepStrictEqual(okCheck.skippedSheets, ['说明封面']);
+      assert.strictEqual(okCheck.summary.total, 5);
+
+      // 2) Pre-flight fail-closed traps
+      const dirtyRows = [
+        { tagName: 'TagA', address: '%I0.0', dataType: 'Bool', ioType: 'DI', role: 'estop_ch1', polarity: 'NO' }, // SAFETY_POLARITY_VIOLATION
+        { tagName: 'TagB', address: '%I0.1', dataType: 'Bool', ioType: 'DI', role: 'estop_ch2' }, // SAFETY_POLARITY_UNSPECIFIED
+        { tagName: 'TagA', address: '%I0.2', dataType: 'Bool', ioType: 'DI' }, // DUPLICATE_TAG_NAME
+        { tagName: 'WordOverlap1', address: '%IW0', dataType: 'Int', ioType: 'AI' }, // ADDRESS_CONFLICT with %I0.0..0.2
+        { tagName: 'WordOverlap2', address: '%IW64', dataType: 'Int', ioType: 'AI' },
+        { tagName: 'WordOverlap3', address: '%IW65', dataType: 'Int', ioType: 'AI' }, // ADDRESS_CONFLICT byte 65
+        { tagName: 'BitBad', address: '%I1.8', dataType: 'Bool', ioType: 'DI' }, // BIT_OUT_OF_RANGE
+        { tagName: 'OobAddr', address: '%I40000.0', dataType: 'Bool', ioType: 'DI' }, // ADDRESS_OUT_OF_BOUNDS
+        { tagName: 'BadType', address: '%Q0.0', dataType: 'String', ioType: 'DO' }, // ILLEGAL_DATA_TYPE
+        { tagName: 'WidthMismatch', address: '%QW10', dataType: 'Bool', ioType: 'AO' }, // ADDRESS_TYPE_MISMATCH + IO_DIRECTION_MISMATCH
+        { tagName: 'DirMismatch', address: '%Q0.1', dataType: 'Bool', ioType: 'DI' }, // IO_DIRECTION_MISMATCH
+        { tagName: 'BadAnalog', address: '%IW70', dataType: 'Int', ioType: 'AI', engMin: 100, engMax: 10, alarmLL: 50, alarmL: 20, alarmH: 80, alarmHH: 90 }, // ANALOG_RANGE_INVALID
+        { tagName: 'OrphanMotor', address: '%I2.0', dataType: 'Bool', ioType: 'DI', equipment: 'M99', role: 'motor_overload', polarity: 'NC' }, // EQUIPMENT_INCOMPLETE_WIRING
+      ];
+      const badRes = xlsxIo.validateIoExcel({ rows: dirtyRows });
+      assert.strictEqual(badRes.valid, false);
+      const rules = new Set(badRes.violations.filter((v) => v.severity === 'error').map((v) => v.rule));
+      for (const expectedRule of [
+        'SAFETY_POLARITY_VIOLATION',
+        'SAFETY_POLARITY_UNSPECIFIED',
+        'DUPLICATE_TAG_NAME',
+        'ADDRESS_CONFLICT',
+        'BIT_OUT_OF_RANGE',
+        'ADDRESS_OUT_OF_BOUNDS',
+        'ILLEGAL_DATA_TYPE',
+        'ADDRESS_TYPE_MISMATCH',
+        'IO_DIRECTION_MISMATCH',
+        'ANALOG_RANGE_INVALID',
+        'EQUIPMENT_INCOMPLETE_WIRING',
+      ]) {
+        assert(rules.has(expectedRule), `Expected validation rule ${expectedRule}, got: ${[...rules].join(', ')}`);
+      }
+
+      return `xlsx round-trip + ${rules.size} pre-flight traps verified`;
+    });
+
+    await runTest('station_gen.js & d_analyze RPC: 48点产线点表整站综合 + V20 LAD + HMI报警 + 脏表拦截 + Harness Lint', async () => {
+      const repoRoot = path.resolve(__dirname, '..', '..', '..');
+      const sampleXlsx = path.join(repoRoot, 'benchmarks', 'station_builder', 'sample_line_io.xlsx');
+      const sampleProc = path.join(repoRoot, 'benchmarks', 'station_builder', 'sample_line_process.json');
+      const { lintSclSource } = require(path.join(repoRoot, 'benchmarks', 'runner', 'generate-plc-harness'));
+      const { writeXlsxWorkbook } = require('./lib/xlsx_io');
+
+      const stRt = path.join(workDir, 'gw-station-rt');
+      const stGw = makeGatewayClient('station-rpc', {
+        D_RUNTIME_DIR: stRt,
+        D_GATEWAY_CONFIG: cfgPath,
+      });
+      await stGw.init();
+
+      // 1) Valid 48-point xlsx over Gateway D d_analyze(validate_io_excel + plan_station)
+      const valRpc = await stGw.call('d_analyze', { action: 'validate_io_excel', file_path: sampleXlsx });
+      assert(!(valRpc.result && valRpc.result.isError));
+      const valParsed = parseRes(valRpc);
+      assert.strictEqual(valParsed.valid, true);
+      assert.strictEqual(valParsed.summary.total, 48);
+
+      const outDir = path.join(workDir, 'station_out');
+      const planRpc = await stGw.call('d_analyze', {
+        action: 'plan_station',
+        file_path: sampleXlsx,
+        process_path: sampleProc,
+        out_dir: outDir,
+      });
+      assert(!(planRpc.result && planRpc.result.isError));
+      const planParsed = parseRes(planRpc);
+      assert.strictEqual(planParsed.ok, true);
+      assert.strictEqual(planParsed.staticAudit.errors, 0);
+      assert.strictEqual(planParsed.specValidation.valid, true);
+      assert(planParsed.hmiAlarms.alarms.length >= 10);
+      assert(planParsed.hmiAlarms.alarms.every((a) => /^%DB100\.DBX\d+\.\d+$/.test(a.address)));
+      assert(fs.existsSync(path.join(outDir, '05_lad_blocks', 'Main.s7dcl')));
+      assert(fs.existsSync(path.join(outDir, '08_hmi_alarms', 'hmi_alarms_v20.json')));
+
+      // Verify all generated SCL blocks & PLCSIM verify harness pass lintSclSource with 0 errors
+      const bp = planParsed.blueprint;
+      assert.strictEqual(bp.hardwareModules.length, 4);
+      assert.deepStrictEqual(
+        bp.hardwareModules.map((m) => `${m.kind}@${m.startAddress}`),
+        ['DI32@0', 'DQ32@0', 'AI8@64', 'AQ4@64']
+      );
+      for (const sclObj of [...bp.globalDbs, ...bp.goldenScls, ...bp.instanceDbs, ...bp.stationFcs]) {
+        const lintRes = lintSclSource('\uFEFF' + sclObj.scl, { label: sclObj.name });
+        assert.strictEqual(lintRes.errors.length, 0, `${sclObj.name} lint errors: ${lintRes.errors.join('; ')}`);
+      }
+      for (const vf of bp.verifyHarness.files) {
+        const lintRes = lintSclSource('\uFEFF' + vf.content, { label: vf.name });
+        assert.strictEqual(lintRes.errors.length, 0, `${vf.name} lint errors: ${lintRes.errors.join('; ')}`);
+      }
+
+      // 2) Dirty .xlsx fails closed and blocks plan_station
+      const dirtyXlsx = path.join(workDir, 'dirty_estop.xlsx');
+      writeXlsxWorkbook(dirtyXlsx, [
+        {
+          name: 'IO',
+          rows: [
+            ['变量名', '地址', '数据类型', '信号类型', '所属设备', '极性'],
+            ['急停1', '%I0.0', 'Bool', 'DI', 'ESTOP', 'NO'],
+            ['电机1', '%I0.0', 'Bool', 'DO', 'M01', 'NO'],
+          ],
+        },
+      ]);
+      const dirtyPlan = await stGw.call('d_analyze', { action: 'plan_station', file_path: dirtyXlsx });
+      assert.strictEqual(dirtyPlan.result.isError, true);
+      const dirtyPayload = parseRes(dirtyPlan);
+      assert.strictEqual(dirtyPayload.blocked, true);
+      assert(dirtyPayload.validation.errorCount >= 2);
+
+      // 3) Unsafe out_dir blocked
+      const unsafePlan = await stGw.call('d_analyze', {
+        action: 'plan_station',
+        file_path: sampleXlsx,
+        out_dir: 'C:\\Windows\\System32\\tia_bad',
+      });
+      assert.strictEqual(unsafePlan.result.isError, true);
+      assert.strictEqual(parseRes(unsafePlan).unsafe_path, true);
+
+      await stGw.close();
+      return `48-pt station synthesized, ${planParsed.hmiAlarms.alarms.length} HMI alarms, 0 SCL lint errors & dirty xlsx blocked`;
+    });
+
+    await runTest('blocks.js: Upstream B 超长响应 GetExport 自动翻页拼接 (GetBlocksWithHierarchy > 20k chars)', async () => {
+      const fullHierJson = JSON.stringify({
+        root: {
+          name: '程序块',
+          groups: [
+            {
+              name: 'Station1',
+              groups: [],
+              blocks: [
+                { name: 'FB_PagedTarget', isConsistent: true, isKnowHowProtected: false, attributes: [{ name: 'Number', value: 12 }, { name: 'AutoNumber', value: true }] },
+              ],
+            },
+          ],
+          blocks: [{ name: 'Main', isConsistent: true, isKnowHowProtected: false, attributes: [] }],
+        },
+      });
+      const splitAt = Math.floor(fullHierJson.length / 2);
+      const page1 = fullHierJson.slice(0, splitAt);
+      const page2 = fullHierJson.slice(splitAt);
+      const getExportOffsets = [];
+      const rtPaged = path.join(workDir, 'paged-export-rt');
+      const mockBPaged = {
+        name: 'b',
+        ready: true,
+        hasTool: (t) => ['GetBlocksWithHierarchy', 'GetExport', 'ExportBlock', 'ImportBlock', 'ImportPlcExternalSource', 'DeletePlcExternalSource', 'GenerateBlocksFromExternalSource', 'CompileAndDiagnosePlc', 'MoveBlockToGroup', 'DeletePlcBlock'].includes(t),
+        callTool: async (t, a) => {
+          if (t === 'GetBlocksWithHierarchy') {
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  message: page1,
+                  meta: {
+                    truncated: true,
+                    exportId: 'ex_test_001',
+                    offset: 0,
+                    returned: page1.length,
+                    totalLength: fullHierJson.length,
+                    nextOffset: page1.length,
+                    eof: false,
+                  },
+                }),
+              }],
+            };
+          }
+          if (t === 'GetExport') {
+            getExportOffsets.push(a.offset);
+            assert.strictEqual(a.exportId, 'ex_test_001');
+            assert.strictEqual(a.offset, page1.length);
+            return {
+              content: [{
+                type: 'text',
+                text: JSON.stringify({
+                  message: page2,
+                  meta: {
+                    ok: true,
+                    exportId: 'ex_test_001',
+                    offset: a.offset,
+                    returned: page2.length,
+                    totalLength: fullHierJson.length,
+                    nextOffset: null,
+                    eof: true,
+                  },
+                }),
+              }],
+            };
+          }
+          if (t === 'ExportBlock') {
+            fs.mkdirSync(a.exportPath, { recursive: true });
+            fs.writeFileSync(path.join(a.exportPath, 'FB_PagedTarget.xml'), '<Document><SW.Blocks.FB><AttributeList><Name>FB_PagedTarget</Name></AttributeList></SW.Blocks.FB></Document>', 'utf8');
+            return { content: [{ type: 'text', text: 'exported' }] };
+          }
+          if (t === 'CompileAndDiagnosePlc') {
+            return { content: [{ type: 'text', text: JSON.stringify({ state: 'Success', errorCount: 0, errors: [] }) }] };
+          }
+          return { content: [{ type: 'text', text: JSON.stringify({ ok: true }) }] };
+        },
+      };
+      const bhPaged = createBlockHandlers({
+        getActive: () => 'b',
+        upstreams: new Map([['b', mockBPaged]]),
+        ensureUpstream: async () => mockBPaged,
+        callAnyTool: (u, t, a) => u.callTool(t, a),
+        ensureLockOwnership: () => {},
+        audit: () => {},
+        INBOX_DIR: path.join(rtPaged, 'inbox'),
+        OUTBOX_DIR: path.join(rtPaged, 'outbox'),
+        RUNTIME_DIR: rtPaged,
+      });
+
+      const dryPaged = parseRes(await bhPaged.handleWriteBlock({
+        block: 'FB_PagedTarget',
+        format: 'scl',
+        plc: 'PLC_1',
+        content: 'FUNCTION_BLOCK "FB_PagedTarget"\nBEGIN\nEND_FUNCTION_BLOCK\n',
+      }));
+      assert.strictEqual(dryPaged.preflight.exists, true);
+      assert.strictEqual(dryPaged.preflight.originPath, 'Station1/FB_PagedTarget');
+      assert.strictEqual(dryPaged.preflight.number, 12);
+      assert.deepStrictEqual(getExportOffsets, [page1.length]);
+
+      return `GetExport 2-page unwrap verified (${fullHierJson.length} chars)`;
+    });
   } finally {
     for (const fn of cleanupHooks) {
       try {

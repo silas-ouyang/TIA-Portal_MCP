@@ -902,14 +902,114 @@ function createBlockHandlers(ctx) {
     return up.name === 'b' && typeof up.hasTool === 'function' && up.hasTool('CallTool');
   }
 
+  function getExportMeta(obj) {
+    if (!obj || typeof obj !== 'object') return {};
+    if (obj.meta && typeof obj.meta === 'object') return obj.meta;
+    if (obj.Meta && typeof obj.Meta === 'object') return obj.Meta;
+    return obj;
+  }
+
+  function extractExportSlice(obj) {
+    for (const key of ['message', 'Message', 'text', 'Text', 'chunk', 'Chunk', 'content', 'Content', 'data', 'Data']) {
+      if (typeof obj[key] === 'string') return obj[key];
+    }
+    return null;
+  }
+
+  async function unwrapPagedExportText(up, tool, rawText, timeoutMs, customCaller) {
+    if (!up || (up.name !== 'b' && up.name !== 'w') || tool === 'GetExport') {
+      return { ok: true, unwrapped: false, text: rawText };
+    }
+    if (typeof rawText !== 'string' || !rawText.includes('"exportId"')) {
+      return { ok: true, unwrapped: false, text: rawText };
+    }
+    let obj;
+    try {
+      obj = JSON.parse(rawText);
+    } catch {
+      return { ok: true, unwrapped: false, text: rawText };
+    }
+    const meta = getExportMeta(obj);
+    const exportId = meta.exportId ?? meta.ExportId ?? obj.exportId ?? obj.ExportId ?? '';
+    const initEof =
+      typeof meta.eof === 'boolean'
+        ? meta.eof
+        : typeof meta.Eof === 'boolean'
+          ? meta.Eof
+          : typeof obj.eof === 'boolean'
+            ? obj.eof
+            : obj.Eof;
+    if (!exportId || typeof exportId !== 'string' || typeof initEof !== 'boolean') {
+      return { ok: true, unwrapped: false, text: rawText };
+    }
+    const headSlice = extractExportSlice(obj);
+    if (headSlice === null) {
+      return { ok: true, unwrapped: false, text: rawText };
+    }
+    if (initEof === true) {
+      return { ok: true, unwrapped: true, text: headSlice };
+    }
+    if (!customCaller && !canCallTool(up, 'GetExport')) {
+      return { ok: true, unwrapped: false, text: rawText };
+    }
+
+    const chunks = [headSlice];
+    let offset = Number(meta.nextOffset ?? meta.NextOffset ?? obj.nextOffset ?? obj.NextOffset ?? headSlice.length);
+    let eof = false;
+    const maxPages = 50;
+    for (let page = 0; page < maxPages && !eof; page++) {
+      if (!Number.isFinite(offset) || offset < 0) break;
+      const pageRes = customCaller
+        ? await customCaller(up, 'GetExport', { exportId, offset }, timeoutMs)
+        : await callAnyTool(up, 'GetExport', { exportId, offset }, timeoutMs);
+      const pageText = textOf(pageRes);
+      if (isToolFailure(pageRes)) {
+        return { ok: false, error: `GetExport(${exportId}, offset=${offset}) 失败：${pageText}` };
+      }
+      let p;
+      try {
+        p = JSON.parse(pageText);
+      } catch {
+        return { ok: false, error: `GetExport(${exportId}, offset=${offset}) 返回非 JSON：${pageText.slice(0, 300)}` };
+      }
+      const pMeta = getExportMeta(p);
+      const pageErr = pMeta.error || pMeta.Error || (p && (p.error || p.Error));
+      if (pageErr) {
+        return { ok: false, error: `GetExport(${exportId}, offset=${offset}) 返回错误：${pageErr}` };
+      }
+      const slice = p && typeof p === 'object' ? extractExportSlice(p) : null;
+      if (slice === null) {
+        return { ok: false, error: `GetExport(${exportId}, offset=${offset}) 缺少分片文本字段` };
+      }
+      chunks.push(slice);
+      const pageEof = pMeta.eof !== undefined ? pMeta.eof : pMeta.Eof !== undefined ? pMeta.Eof : (p.eof ?? p.Eof);
+      eof = Boolean(pageEof);
+      const rawNext = pMeta.nextOffset ?? pMeta.NextOffset ?? p.nextOffset ?? p.NextOffset;
+      const nextOff = rawNext !== undefined && rawNext !== null ? Number(rawNext) : offset + slice.length;
+      if (!Number.isFinite(nextOff) || nextOff <= offset) break;
+      offset = nextOff;
+    }
+    if (!eof) {
+      return { ok: false, error: `GetExport(${exportId}) 超过最大页数 ${maxPages} 仍未结束` };
+    }
+    return { ok: true, unwrapped: true, text: chunks.join('') };
+  }
+
   async function invokeTool(up, tool, toolArgs, timeoutMs = 900000, customCaller = null) {
     try {
       const res = customCaller
         ? await customCaller(up, tool, toolArgs, timeoutMs)
         : await callAnyTool(up, tool, toolArgs, timeoutMs);
-      const text = textOf(res);
+      const rawText = textOf(res);
       const bad = isToolFailure(res);
-      return { ok: !bad, res, text, error: bad ? text : null };
+      if (bad) {
+        return { ok: false, res, text: rawText, error: rawText };
+      }
+      const paged = await unwrapPagedExportText(up, tool, rawText, timeoutMs, customCaller);
+      if (!paged.ok) {
+        return { ok: false, res, text: paged.error, error: paged.error };
+      }
+      return { ok: true, res, text: paged.text, error: null };
     } catch (e) {
       return { ok: false, res: null, text: e.message || String(e), error: e.message || String(e) };
     }

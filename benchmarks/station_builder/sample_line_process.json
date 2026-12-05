@@ -1,0 +1,17 @@
+{
+  "stationName": "AutoLine_Assembly_S7_1500",
+  "plcName": "PLC_1",
+  "cpuMlfb": "6ES7 513-1AM03-0AB0",
+  "cpuVersion": "V3.1",
+  "plcIp": "192.168.250.10",
+  "description": "自动化装配与分拣产线：步10上料输送(M01) -> 步20定位夹紧加工(CYL01/M02) -> 步30推杆分拣与阻挡复位(CYL02/CYL03/M03) -> 步40批次计数循环",
+  "steps": {
+    "feedMotor": "M01_上料输送",
+    "processMotor": "M02_主轴加工",
+    "clampCylinder": "CYL01_定位夹紧",
+    "sortCylinder": "CYL02_分拣推杆",
+    "feedTimeMs": 300,
+    "processTimeMs": 400,
+    "sortTimeMs": 300
+  }
+}

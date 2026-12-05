@@ -1236,6 +1236,8 @@ function main() {
   const checks = [
     ['网关主程序', GW],
     ['离线分析套件 (analyzer.js)', path.join(ROOT, 'gateway', 'lib', 'analyzer.js')],
+    ['Excel I/O 点表校验器 (xlsx_io.js)', path.join(ROOT, 'gateway', 'lib', 'xlsx_io.js')],
+    ['整站综合生成器 (station_gen.js)', path.join(ROOT, 'gateway', 'lib', 'station_gen.js')],
     ['Node 运行时', NODE],
     ['上游 A（47 工具 / V15–V21.1）', path.join(ROOT, 'upstreams', 'a', 'tia-portal-mcp.exe')],
     ['上游 B V20 运行时', path.join(ROOT, 'upstreams', 'b', 'runtime', 'v20', 'TiaMcpServer.exe')],

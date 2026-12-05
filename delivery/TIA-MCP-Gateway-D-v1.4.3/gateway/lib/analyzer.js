@@ -15,6 +15,9 @@ const fs = require('fs');
 const path = require('path');
 const { ok, fail } = require('./utils');
 const { validateS7dclSource, renderLadAsciiPreview } = require('./lad_builder');
+const { validateSafeOutputPath } = require('./safety');
+const { validateIoExcel } = require('./xlsx_io');
+const { generateStationPlan, buildHmiAlarmTable, writeStationArtifacts } = require('./station_gen');
 
 const MAX_ANALYZE_FILE_BYTES = 512 * 1024;
 const MAX_ANALYZE_FILES = 200;
@@ -1915,6 +1918,98 @@ function previewLadCode(args = {}) {
   return { ok: true, action: 'preview_lad', ...preview };
 }
 
+function planStationFromIo(args = {}) {
+  let processSpec = args.process_spec;
+  if (typeof processSpec === 'string' && processSpec.trim()) {
+    processSpec = JSON.parse(processSpec.replace(/^\uFEFF/, ''));
+  }
+  if (!processSpec && typeof args.process_path === 'string' && args.process_path.trim()) {
+    processSpec = JSON.parse(fs.readFileSync(args.process_path, 'utf8').replace(/^\uFEFF/, ''));
+  }
+
+  if (typeof args.out_dir === 'string' && args.out_dir.trim()) {
+    const pathCheck = validateSafeOutputPath(args.out_dir);
+    if (!pathCheck.ok) {
+      return {
+        ok: false,
+        unsafe_path: true,
+        error: `out_dir 不安全：${pathCheck.reason || pathCheck.error || '系统敏感目录禁止写入'}`,
+      };
+    }
+  }
+
+  const blueprint = generateStationPlan(args, processSpec || {}, {
+    strictSafetyPolarity: args.strict_safety_polarity !== false,
+    maxIoByte: args.max_io_byte,
+    maxMemoryByte: args.max_memory_byte,
+  });
+  if (!blueprint.ok) {
+    return blueprint;
+  }
+
+  const dbAlarmsObj = blueprint.globalDbs.find((d) => d.name === 'DB_HMI_Alarms');
+  const dbLayoutRes = dbAlarmsObj ? computeDbLayout({ content: dbAlarmsObj.scl, dbNumber: 100 }) : null;
+  blueprint.hmiAlarms = buildHmiAlarmTable(blueprint.equipment, dbLayoutRes);
+  blueprint.dbHmiAlarmsLayout = dbLayoutRes;
+
+  const auditFiles = [
+    ...blueprint.globalDbs.map((d) => ({ path: `${d.name}.scl`, content: d.scl })),
+    ...blueprint.goldenScls.map((b) => ({ path: `${b.name}.scl`, content: b.scl })),
+    ...blueprint.instanceDbs.map((b) => ({ path: `${b.name}.scl`, content: b.scl })),
+    ...blueprint.stationFcs.map((b) => ({ path: `${b.name}.scl`, content: b.scl })),
+    ...blueprint.ladBlocks.map((b) => ({ path: `${b.name}.s7dcl`, content: b.s7dcl })),
+  ];
+  const staticAudit = auditPlcCode({ files: auditFiles });
+  const specValidation = validateProjectSpec({ spec: blueprint.projectSpec });
+  const cpuRecommendation = selectSiemensCpu({
+    io_count: Math.max(32, blueprint.validation.summary.total || 48),
+    web_api: true,
+  });
+
+  if (!staticAudit.ok || !staticAudit.qualityPassed || !specValidation.valid) {
+    return {
+      ok: false,
+      action: 'plan_station',
+      error: '生成的整站工程未通过离线静态审计或规格校验，已拦截输出。',
+      staticAudit,
+      specValidation,
+    };
+  }
+
+  let writtenArtifacts = null;
+  if (typeof args.out_dir === 'string' && args.out_dir.trim()) {
+    writtenArtifacts = writeStationArtifacts(blueprint, args.out_dir);
+  }
+
+  const out = {
+    ok: true,
+    action: 'plan_station',
+    stationName: blueprint.process.stationName,
+    validation: blueprint.validation,
+    cpuRecommendation: cpuRecommendation.ok ? cpuRecommendation.recommended : null,
+    specValidation,
+    staticAudit: staticAudit.summary,
+    hmiAlarms: blueprint.hmiAlarms,
+    dbHmiAlarmsLayout: dbLayoutRes,
+    writtenArtifacts,
+    artifactsSummary: {
+      hardwareModules: (blueprint.hardwareModules || []).length,
+      tagTables: blueprint.tagTables.map((t) => ({ tableName: t.tableName, count: t.tags.length })),
+      udts: blueprint.goldenUdts.map((u) => u.name),
+      globalDbs: blueprint.globalDbs.map((d) => d.name),
+      goldenBlocks: blueprint.goldenScls.map((b) => b.name),
+      ladBlocks: blueprint.ladBlocks.map((b) => ({ name: b.name, kind: b.kind, networks: b.spec.networks.length })),
+      instanceDbs: blueprint.instanceDbs.map((d) => d.name),
+      stationFcs: blueprint.stationFcs.map((f) => f.name),
+      verifyCases: blueprint.verifyHarness.totalCases,
+    },
+  };
+  if (args.compact !== true) {
+    out.blueprint = blueprint;
+  }
+  return out;
+}
+
 /* ------------------------------------------------------------------ */
 /* MCP 工具处理器：d_analyze                                           */
 /* ------------------------------------------------------------------ */
@@ -1930,9 +2025,11 @@ async function handleAnalyze(args = {}) {
     else if (action === 'cpu_select') res = selectSiemensCpu(args);
     else if (action === 'validate_spec') res = validateProjectSpec(args);
     else if (action === 'preview_lad') res = previewLadCode(args);
+    else if (action === 'validate_io_excel') res = validateIoExcel(args);
+    else if (action === 'plan_station') res = planStationFromIo(args);
     else {
       return fail(
-        `d_analyze 不支持的 action "${args.action}"。可选：audit | db_layout | impact | decode_xml | cpu_select | validate_spec | preview_lad`
+        `d_analyze 不支持的 action "${args.action}"。可选：audit | db_layout | impact | decode_xml | cpu_select | validate_spec | preview_lad | validate_io_excel | plan_station`
       );
     }
     if (res && res.ok === false) {
@@ -1952,5 +2049,7 @@ module.exports = {
   selectSiemensCpu,
   validateProjectSpec,
   previewLadCode,
+  validateIoExcel,
+  planStationFromIo,
   handleAnalyze,
 };

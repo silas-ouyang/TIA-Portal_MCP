@@ -10,7 +10,7 @@ description: 本机四套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.1
 
 ## 0. 现在只有一个入口：网关 D
 
-已接入宿主默认挂载统一网关 **D**（`1+11` 零第三方依赖架构：`<交付包>/gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts,analyzer}.js`），
+已接入宿主默认挂载统一网关 **D**（`1+13` 零第三方依赖架构：`<交付包>/gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts,analyzer,xlsx_io,station_gen}.js`），
 D 内部再路由到 A/B/C/W。所以实际调用的是 `d_*` 这 **17** 个工具（只读模式下暴露 **11** 个），另暴露 **6** 个原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc` / `tia_code_review` / `tia_handoff_deploy`），并与旁挂的官方只读文档服务器 `siemens-docs`（`search_docs` / `read_page` / `get_toc` / `list_publications`，支持紧凑引用 `tia:<mapId>/<contentId>`、`iox:...` 与 `scope` 参数）互补。
 
 ```text
@@ -30,7 +30,7 @@ d_finish      收尾三连（转离线→编译 0 错→保存；遇 pending_rec
 d_call        任意上游任意工具透传（支持 timeoutMs 与 retries 退避，但写工具遇超时/断连触发 OUTCOME_UNKNOWN 禁重放；拦危险导出路径；自动剥离 A archive_project 双后缀并附着人工指引）
 d_list_tools  查某上游可见工具（B/W 带 filter 时同步查全量工具）
 d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在线状态（已连接时）+ 可选 PLC Web API（/api/jsonrpc，需显式传 plc_ip 且受白名单保护，支持 read_vars/browse_var/include_alarms）+ pending_recovery.json 与 d.log 哈希链完整性（chainIntegrity）及审计尾部/usageSummary；无需先 d_connect
-d_analyze     离线只读分析套件（无需连 TIA，支持 --read-only）：audit（SCL/S7DCL/XML 语义安全审计）、db_layout（非优化标准 DB 绝对偏移表）、impact（离线调用图与爆炸半径）、decode_xml（SimaticML LAD/FBD 折叠伪 SCL + UId 溯源）、cpu_select（S7-1200/1500 选型）、validate_spec（Spec 规则 + G5 安全校验）
+d_analyze     离线只读分析套件（无需连 TIA，支持 --read-only）：audit（SCL/S7DCL/XML 语义安全审计）、db_layout（非优化标准 DB 绝对偏移表）、impact（离线调用图与爆炸半径）、decode_xml（SimaticML LAD/FBD 折叠伪 SCL + UId 溯源）、cpu_select（S7-1200/1500 选型）、validate_spec（Spec 规则 + G5 安全校验）、preview_lad（ASCII 梯形图预览）、validate_io_excel（Excel .xlsx/.csv I/O 点表前置防呆强校验：地址冲突/越界、类型宽度、急停/过载 NC 安全极性拦截）、plan_station（Excel 点表 + 工艺描述一键综合 S7-1500 整站蓝图 + WinCC Unified 报警表 + PLCSIM 验收脚本）
 ```
 
 要点：
