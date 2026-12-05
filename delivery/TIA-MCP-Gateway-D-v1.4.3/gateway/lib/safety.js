@@ -379,6 +379,60 @@ function verifyExportedFiles(files) {
   };
 }
 
+const IPV4_TARGET_RE = /^(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}$/;
+
+function normalizeAllowedOnlineTargets(cfg = {}, env = process.env) {
+  const seen = new Set();
+  const list = [];
+  const add = (raw) => {
+    const s = String(raw == null ? '' : raw).trim();
+    if (!s || seen.has(s)) return;
+    seen.add(s);
+    list.push(s);
+  };
+  if (cfg && Array.isArray(cfg.allowedOnlineTargets)) {
+    for (const item of cfg.allowedOnlineTargets) add(item);
+  }
+  if (env && typeof env.D_ALLOWED_ONLINE_TARGETS === 'string' && env.D_ALLOWED_ONLINE_TARGETS.trim()) {
+    for (const item of env.D_ALLOWED_ONLINE_TARGETS.split(',')) add(item);
+  }
+  return list;
+}
+
+function checkOnlineTargetAllowed(targetIpOrHost, allowedList = []) {
+  const list = Array.isArray(allowedList) ? allowedList.filter(Boolean) : [];
+  if (list.length === 0) {
+    return { allowed: true, enforced: false };
+  }
+  const raw = String(targetIpOrHost == null ? '' : targetIpOrHost).trim();
+  if (!raw) {
+    return {
+      allowed: false,
+      enforced: true,
+      code: 'online_target_blocked',
+      target: raw,
+      allowedTargets: list,
+      reason: `已启用在线/下载目标 IP 白名单（allowedOnlineTargets），但目标地址为空；允许列表：${list.join(', ')}。`,
+    };
+  }
+  const stripped = raw.replace(/^\[([^\]]+)\](?::\d+)?$/, '$1').replace(/:\d+$/, '').trim();
+  if (!IPV4_TARGET_RE.test(stripped)) {
+    // 非 IPv4（例如上游 A V21 传接口名 "PN/IE_1" 或 "1 X1"）放行并提示
+    return { allowed: true, enforced: true, nonIpv4Interface: true, target: raw };
+  }
+  if (list.includes(stripped)) {
+    return { allowed: true, enforced: true, target: stripped };
+  }
+  return {
+    allowed: false,
+    enforced: true,
+    code: 'online_target_blocked',
+    target: stripped,
+    allowedTargets: list,
+    reason: `目标 PLC IP "${stripped}" 不在 allowedOnlineTargets / D_ALLOWED_ONLINE_TARGETS 允许白名单（${list.join(', ')}）内，已阻断在线/下载请求。`,
+  };
+}
+
 module.exports = {
   READ_ONLY_BLOCKED_TOOLS,
   isReadOnlyMode,
@@ -391,4 +445,6 @@ module.exports = {
   validateSafeOutputPath,
   checkCallOutputPaths,
   verifyExportedFiles,
+  normalizeAllowedOnlineTargets,
+  checkOnlineTargetAllowed,
 };

@@ -358,7 +358,7 @@ function makeGatewayClient(tag, extraEnv) {
       assert.strictEqual(typeof g.fail, 'function');
       assert.strictEqual(typeof g.textOf, 'function');
       assert.strictEqual(typeof g.collectBlockFiles, 'function');
-      assert(Array.isArray(g.TOOLS) && g.TOOLS.length === 16 && g.TOOLS.some((t) => t.name === 'd_diag'));
+      assert(Array.isArray(g.TOOLS) && g.TOOLS.length === 17 && g.TOOLS.some((t) => t.name === 'd_diag') && g.TOOLS.some((t) => t.name === 'd_analyze'));
       assert.deepStrictEqual(g.parseLoose('prefix {"ok":true,"n":1} suffix'), { ok: true, n: 1 });
       assert.strictEqual(g.parseLoose('not json'), null);
       assert.strictEqual(g.parseLoose(undefined), null);
@@ -699,6 +699,7 @@ function makeGatewayClient(tag, extraEnv) {
             byVersion: { '20': { command: NODE, args: [mockBPath], version: '20' } },
           },
           c: { label: 'Mock C', kind: 'stdio', installed: false, command: 'NUL', args: [] },
+          w: { label: 'Mock W', kind: 'stdio', installed: false, command: 'NUL', args: [] },
         },
       }),
       'utf8'
@@ -1363,7 +1364,7 @@ function makeGatewayClient(tag, extraEnv) {
       assert.strictEqual(tail.usageSummary.byTool.Compile.errors, 1);
 
       const prefTools = g.buildTools({ preferences: { preferredLanguage: 'LAD', preferredBlock: 'FB_FC' } });
-      assert.strictEqual(prefTools.length, 16);
+      assert.strictEqual(prefTools.length, 17);
       assert(prefTools.find((t) => t.name === 'd_write_block').description.includes('【配置偏好】'));
       assert(prefTools.find((t) => t.name === 'd_connect').description.includes('默认语言=LAD'));
 
@@ -1563,7 +1564,8 @@ function makeGatewayClient(tag, extraEnv) {
 
       const listed = await roGw.rpc('tools/list', {});
       const toolNames = (listed.result.tools || []).map((t) => t.name);
-      assert.strictEqual(toolNames.length, 10);
+      assert.strictEqual(toolNames.length, 11);
+      assert(toolNames.includes('d_analyze'));
       assert(!toolNames.includes('d_write_block') && !toolNames.includes('d_save') && !toolNames.includes('d_download'));
 
       const wrBlk = await roGw.call('d_write_block', { block: 'FC_1', format: 'scl', content: 'FUNCTION "FC_1" : Void' });
@@ -1638,9 +1640,20 @@ function makeGatewayClient(tag, extraEnv) {
       // 2) MCP prompts/list & prompts/get
       const pl = await pGw.rpc('prompts/list', {});
       const pNames = (pl.result.prompts || []).map((p) => p.name);
-      assert.deepStrictEqual(pNames, ['tia_audit_project', 'tia_safe_edit_block', 'tia_block_impact', 'tia_diagnose_plc']);
+      assert.deepStrictEqual(pNames, [
+        'tia_audit_project',
+        'tia_safe_edit_block',
+        'tia_block_impact',
+        'tia_diagnose_plc',
+        'tia_code_review',
+        'tia_handoff_deploy',
+      ]);
       const pgOk = await pGw.rpc('prompts/get', { name: 'tia_safe_edit_block', arguments: { block: 'FB_Valve', format: 'scl' } });
       assert(pgOk.result && pgOk.result.messages[0].content.text.includes('FB_Valve'));
+      const pgRev = await pGw.rpc('prompts/get', { name: 'tia_code_review', arguments: { path_or_block: 'FB_Valve' } });
+      assert(pgRev.result && pgRev.result.messages[0].content.text.includes('d_analyze'));
+      const pgHandoff = await pGw.rpc('prompts/get', { name: 'tia_handoff_deploy', arguments: { target_ip: '192.168.250.10' } });
+      assert(pgHandoff.result && pgHandoff.result.messages[0].content.text.includes('192.168.250.10'));
       const pgMissing = await pGw.rpc('prompts/get', { name: 'tia_safe_edit_block', arguments: {} });
       assert(pgMissing.error && pgMissing.error.code === -32602);
 
@@ -1767,13 +1780,286 @@ function makeGatewayClient(tag, extraEnv) {
       assert.strictEqual(legCheck.legacyEntries, 1);
       assert.strictEqual(legCheck.checkedEntries, 3);
 
-      // 篡改第 2 条记录的 ok 字段
+      //篡改第 2 条记录的 ok 字段
       const tampered = lines.map((l) => JSON.parse(l));
       tampered[1].ok = false;
       const badCheck = g.verifyAuditChain(tampered);
       assert.strictEqual(badCheck.valid, false);
       assert.strictEqual(badCheck.brokenAtIndex, 1);
       return 'hash-chained audit & tamper detection ok';
+    });
+
+    await runTest('analyzer.js 离线 6 项套件: audit / db_layout / impact / decode_xml / cpu_select / validate_spec', () => {
+      // 1) audit: stateful-on-temp, state-machine-deadend, case-missing-else, unbounded-loop, direct-io-in-fb-fc, duplicate-output-write
+      const badScl = [
+        'FUNCTION_BLOCK "FB_Buggy"',
+        'VAR_OUTPUT',
+        '  OutRun : Bool;',
+        'END_VAR',
+        'VAR_TEMP',
+        '  tmrDelay : TON;',
+        'END_VAR',
+        'VAR',
+        '  statStep : Int;',
+        'END_VAR',
+        'BEGIN',
+        '  #OutRun := FALSE;',
+        '  #OutRun := TRUE;',
+        '  %Q0.0 := TRUE;',
+        '  WHILE TRUE DO',
+        '    #statStep := 1;',
+        '  END_WHILE;',
+        '  CASE #statStep OF',
+        '    0:',
+        '      #statStep := 99;',
+        '    1:',
+        '      #OutRun := FALSE;',
+        '  END_CASE;',
+        'END_FUNCTION_BLOCK',
+      ].join('\n');
+      const audBad = g.auditPlcCode({ content: badScl, format: 'scl' });
+      assert.strictEqual(audBad.ok, true);
+      assert.strictEqual(audBad.qualityPassed, false);
+      const rulesHit = new Set(audBad.findings.map((f) => f.rule));
+      assert(rulesHit.has('stateful-on-temp'), 'must catch TON in VAR_TEMP');
+      assert(rulesHit.has('state-machine-deadend'), 'must catch undefined CASE target & no-exit branch');
+      assert(rulesHit.has('case-missing-else'), 'must catch missing ELSE');
+      assert(rulesHit.has('unbounded-loop'), 'must catch unbounded WHILE');
+      assert(rulesHit.has('direct-io-in-fb-fc'), 'must catch %Q0.0 in FB');
+      assert(rulesHit.has('duplicate-output-write'), 'must catch duplicate #OutRun assignment');
+
+      const goodScl = [
+        'FUNCTION_BLOCK "FB_Clean"',
+        'VAR_INPUT',
+        '  Start : Bool;',
+        'END_VAR',
+        'VAR_OUTPUT',
+        '  Running : Bool;',
+        'END_VAR',
+        'VAR',
+        '  statStep : Int;',
+        '  statTmr : TON_TIME;',
+        'END_VAR',
+        'BEGIN',
+        '  CASE #statStep OF',
+        '    0:',
+        '      IF #Start THEN #statStep := 1; END_IF;',
+        '    1:',
+        '      #statStep := 0;',
+        '    ELSE',
+        '      #statStep := 0;',
+        '  END_CASE;',
+        'END_FUNCTION_BLOCK',
+      ].join('\n');
+      const audGood = g.auditPlcCode({ content: goodScl, format: 'scl' });
+      assert.strictEqual(audGood.qualityPassed, true);
+      assert.strictEqual(audGood.summary.errors, 0);
+
+      // 2) db_layout: 标准访问 DB + UDT 展开 + 优化访问拒收 + 缺 UDT 报错
+      const udtSrc = 'TYPE "UDT_Drive"\nSTRUCT\n  Ready : Bool;\n  Speed : Real;\nEND_STRUCT\nEND_TYPE';
+      const stdDb = [
+        'DATA_BLOCK "DB_Line"',
+        '{ S7_Optimized_Access := \'FALSE\' }',
+        'STRUCT',
+        '  bAuto : Bool;',
+        '  bRun : Bool;',
+        '  byStatus : Byte;',
+        '  wAlarm : Word;',
+        '  rFlow : Real;',
+        '  Drive : "UDT_Drive";',
+        'END_STRUCT',
+        'BEGIN',
+        'END_DATA_BLOCK',
+      ].join('\n');
+      const lay = g.computeDbLayout({ content: stdDb, udtContents: [udtSrc], dbNumber: 12 });
+      assert.strictEqual(lay.ok, true);
+      const findRow = (p) => lay.rows.find((r) => r.path === p);
+      assert.strictEqual(findRow('bAuto').address, 'DB12.DBX0.0');
+      assert.strictEqual(findRow('bRun').address, 'DB12.DBX0.1');
+      assert.strictEqual(findRow('byStatus').address, 'DB12.DBB1');
+      assert.strictEqual(findRow('wAlarm').address, 'DB12.DBW2');
+      assert.strictEqual(findRow('rFlow').address, 'DB12.DBD4');
+      assert.strictEqual(findRow('Drive.Ready').address, 'DB12.DBX8.0');
+      assert.strictEqual(findRow('Drive.Speed').address, 'DB12.DBD10');
+      assert.strictEqual(lay.totalBytes, 14);
+
+      const optDb = 'DATA_BLOCK "DB_Opt"\n{ S7_Optimized_Access := \'TRUE\' }\nSTRUCT\n  x : Bool;\nEND_STRUCT\nEND_DATA_BLOCK';
+      const optLay = g.computeDbLayout({ content: optDb, dbNumber: 1 });
+      assert.strictEqual(optLay.ok, false);
+      assert.strictEqual(optLay.reason, 'optimized_db_unsupported');
+
+      const missLay = g.computeDbLayout({ content: stdDb, dbNumber: 12 });
+      assert.strictEqual(missLay.ok, false);
+      assert(missLay.missingUdts.includes('UDT_Drive'));
+
+      // 3) impact: 调用图 + 传递调用者 + writeOnly 识别
+      const imp = g.analyzeReferencesAndImpact({
+        files: [
+          { path: 'Main.scl', content: 'ORGANIZATION_BLOCK "Main"\nBEGIN\n  "FB_Station"(En := TRUE);\nEND_ORGANIZATION_BLOCK' },
+          { path: 'FB_Station.scl', content: 'FUNCTION_BLOCK "FB_Station"\nBEGIN\n  "FB_Valve"(Cmd := TRUE);\n  "DB_HMI".Status := 1;\nEND_FUNCTION_BLOCK' },
+          { path: 'FB_Valve.scl', content: 'FUNCTION_BLOCK "FB_Valve"\nBEGIN\n  "DB_HMI".ValveCmd := TRUE;\nEND_FUNCTION_BLOCK' },
+        ],
+        target: 'FB_Valve',
+      });
+      assert.strictEqual(imp.ok, true);
+      assert.deepStrictEqual(imp.targetImpact.directCallers, ['FB_Station']);
+      assert(imp.targetImpact.transitiveCallers.includes('Main'));
+      assert(imp.writeOnlySymbols.some((w) => w.symbol === 'DB_HMI.Status'));
+
+      // 4) decode_xml: SimaticML FlgNet 折叠伪 SCL + UId 溯源 + 未知元件告警
+      const ladXml = [
+        '<Document>',
+        '  <SW.Blocks.FC ID="0"><AttributeList><Name>FC_TestLad</Name><ProgrammingLanguage>LAD</ProgrammingLanguage><MemoryLayout>Optimized</MemoryLayout></AttributeList>',
+        '    <ObjectList>',
+        '      <SW.Blocks.CompileUnit ID="1"><AttributeList><NetworkSource><FlgNet>',
+        '        <Parts>',
+        '          <Access Scope="GlobalVariable" UId="21"><Symbol><Component Name="StartBtn"/></Symbol></Access>',
+        '          <Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="StopBtn"/></Symbol></Access>',
+        '          <Access Scope="GlobalVariable" UId="23"><Symbol><Component Name="MotorRun"/></Symbol></Access>',
+        '          <Part Name="Contact" UId="24"/>',
+        '          <Part Name="Contact" UId="25"><Negated Name="operand"/></Part>',
+        '          <Part Name="Coil" UId="26"/>',
+        '          <Part Name="WeirdCustomBox" UId="27"/>',
+        '        </Parts>',
+        '        <Wires>',
+        '          <Wire UId="30"><Powerrail/><NameCon UId="24" Name="in"/></Wire>',
+        '          <Wire UId="31"><IdentCon UId="21"/><NameCon UId="24" Name="operand"/></Wire>',
+        '          <Wire UId="32"><NameCon UId="24" Name="out"/><NameCon UId="25" Name="in"/></Wire>',
+        '          <Wire UId="33"><IdentCon UId="22"/><NameCon UId="25" Name="operand"/></Wire>',
+        '          <Wire UId="34"><NameCon UId="25" Name="out"/><NameCon UId="26" Name="in"/></Wire>',
+        '          <Wire UId="35"><IdentCon UId="23"/><NameCon UId="26" Name="operand"/></Wire>',
+        '        </Wires>',
+        '      </FlgNet></NetworkSource></AttributeList></SW.Blocks.CompileUnit>',
+        '    </ObjectList>',
+        '  </SW.Blocks.FC>',
+        '</Document>',
+      ].join('\n');
+      const dec = g.decodeSimaticMl({ content: ladXml });
+      assert.strictEqual(dec.ok, true);
+      assert.strictEqual(dec.blockName, 'FC_TestLad');
+      assert(dec.pseudoScl.includes('"MotorRun" := ("StartBtn" AND NOT "StopBtn"); (* UId=26 *)'));
+      assert.strictEqual(dec.unfoldedParts.length, 1);
+      assert.strictEqual(dec.unfoldedParts[0].name, 'WeirdCustomBox');
+
+      // 5) cpu_select & validate_spec
+      const selF = g.selectSiemensCpu({ io_count: 300, safety: true, motion_axes: 4, web_api: true });
+      assert.strictEqual(selF.ok, true);
+      assert(selF.recommended.safety === true && selF.recommended.typeIdentifier.startsWith('OrderNumber:6ES7 '));
+
+      const badSpec = g.validateProjectSpec({
+        spec: {
+          projectName: 'Line1',
+          devices: [
+            { name: 'PLC1', typeIdentifier: 'OrderNumber:6ES7 214-1AG40-0XB0/V4.6', ipAddress: '192.168.1.10' },
+            { name: 'PLC1', typeIdentifier: 'BAD_MLFB', ipAddress: '192.168.2.20' },
+          ],
+          blocks: [{ name: 'FC_Bad', language: 'STL' }],
+        },
+      });
+      assert.strictEqual(badSpec.valid, false);
+      const specRules = new Set(badSpec.violations.map((v) => v.rule));
+      assert(specRules.has('UNIQUE_NAMES'));
+      assert(specRules.has('ORDER_NUMBER_FORMAT'));
+      assert(specRules.has('SUBNET_CONSISTENCY'));
+      assert(specRules.has('LANGUAGE_BY_FAMILY'));
+
+      const safetySpec = g.validateProjectSpec({
+        spec: {
+          projectName: 'SafeLine',
+          devices: [{ name: 'F_PLC', typeIdentifier: 'OrderNumber:6ES7 513-1FM03-0AB0/V3.1', ipAddress: '192.168.250.10' }],
+          blocks: [{ name: 'FB_Estop', language: 'F_LAD' }],
+        },
+      });
+      assert.strictEqual(safetySpec.valid, true);
+      assert(safetySpec.violations.some((v) => v.rule === 'G5_SAFETY_HUMAN_GATE'));
+      return 'analyzer 6-in-1 suite ok';
+    });
+
+    await runTest('safety.js & Gateway RPC: IP白名单 + F-Safety守卫 + d_analyze只读可用 + C只读参数传播 + W未装提示', async () => {
+      // 1) checkProtectedBlockGuard F-Safety G5 gate
+      const fBlocked = g.checkProtectedBlockGuard({ exists: true, originPath: 'FB_SafetyStop', programmingLanguage: 'F_LAD' });
+      assert.strictEqual(fBlocked.allowed, false);
+      assert.strictEqual(fBlocked.code, 'safety_block_blocked');
+      const fAllowed = g.checkProtectedBlockGuard(
+        { exists: true, originPath: 'FB_SafetyStop', programmingLanguage: 'F_LAD' },
+        { allow_safety_overwrite: true }
+      );
+      assert.strictEqual(fAllowed.allowed, true);
+
+      // 2) normalizeAllowedOnlineTargets / checkOnlineTargetAllowed
+      const allowedIps = g.normalizeAllowedOnlineTargets({ allowedOnlineTargets: ['192.168.250.10'] }, { D_ALLOWED_ONLINE_TARGETS: '192.168.250.11' });
+      assert.deepStrictEqual(allowedIps, ['192.168.250.10', '192.168.250.11']);
+      assert.strictEqual(g.checkOnlineTargetAllowed('192.168.250.10', allowedIps).allowed, true);
+      assert.strictEqual(g.checkOnlineTargetAllowed('192.168.250.99', allowedIps).allowed, false);
+      assert.strictEqual(g.checkOnlineTargetAllowed('192.168.250.99', []).allowed, true);
+
+      // 3) Gateway RPC with D_ALLOWED_ONLINE_TARGETS + D_READ_ONLY + C/W check
+      const secRt = path.join(workDir, 'gw-v150-sec-rt');
+      const secGw = makeGatewayClient('v150-sec', {
+        D_RUNTIME_DIR: secRt,
+        D_GATEWAY_CONFIG: cfgPath,
+        D_ALLOWED_ONLINE_TARGETS: '192.168.250.10',
+      });
+      await secGw.init();
+
+      // d_analyze over RPC
+      const anRes = await secGw.call('d_analyze', { action: 'cpu_select', io_count: 100, safety: false });
+      assert(!(anRes.result && anRes.result.isError));
+      assert.strictEqual(parseRes(anRes).action, 'cpu_select');
+
+      // d_diag(plc_ip) blocked by IP allowlist
+      const diagBlocked = await secGw.call('d_diag', { mode: 'plc_web', plc_ip: '10.0.0.5' });
+      assert.strictEqual(diagBlocked.result.isError, true);
+      assert.strictEqual(parseRes(diagBlocked).code, 'online_target_blocked');
+
+      // d_download blocked by IP allowlist before calling upstream
+      await secGw.call('d_connect', { version: '20' });
+      const dlBlocked = await secGw.call('d_download', {
+        pc_interface_name: 'PLCSIM',
+        target_interface: '10.0.0.5',
+        confirm: true,
+      });
+      assert.strictEqual(dlBlocked.result.isError, true);
+      assert.strictEqual(parseRes(dlBlocked).code, 'online_target_blocked');
+
+      // Upstream W unconfigured gives clear install message
+      const wUse = await secGw.call('d_use', { server: 'w' });
+      assert.strictEqual(wUse.result.isError, true);
+      assert(JSON.stringify(wUse).includes('asckye/automation-engineering-workbench'));
+      await secGw.close();
+
+      // 4) Read-only mode allows d_analyze & propagates --access-mode read-only to C
+      const roCRt = path.join(workDir, 'gw-roc-rt');
+      const roCLog = path.join(workDir, 'gw-roc.jsonl');
+      const roCCfgPath = path.join(workDir, 'mock-roc.config.json');
+      const roCCfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      roCCfg.upstreams.c = {
+        label: 'Mock C',
+        kind: 'stdio',
+        installed: true,
+        command: process.execPath,
+        args: [mockBPath],
+      };
+      fs.writeFileSync(roCCfgPath, JSON.stringify(roCCfg), 'utf8');
+
+      const roCGw = makeGatewayClient('ro-c', {
+        D_RUNTIME_DIR: roCRt,
+        D_GATEWAY_CONFIG: roCCfgPath,
+        D_READ_ONLY: '1',
+        MOCK_LOG: roCLog,
+      });
+      await roCGw.init();
+      const roAnalyze = await roCGw.call('d_analyze', { action: 'validate_spec', spec: { projectName: 'P1', devices: [{ name: 'PLC1', typeIdentifier: 'OrderNumber:6ES7 513-1AM03-0AB0/V3.1' }] } });
+      assert(!(roAnalyze.result && roAnalyze.result.isError));
+      assert.strictEqual(parseRes(roAnalyze).valid, true);
+
+      await roCGw.call('d_use', { server: 'c' });
+      const cEvents = fs.readFileSync(roCLog, 'utf8').trim().split('\n').map((l) => JSON.parse(l));
+      const cInit = cEvents.find((e) => e.event === 'initialize');
+      assert(cInit && Array.isArray(cInit.argv) && cInit.argv.includes('--access-mode') && cInit.argv.includes('read-only'));
+      await roCGw.close();
+
+      return 'ip allowlist, F-Safety guard, d_analyze read-only & C access-mode verified';
     });
   } finally {
     for (const fn of cleanupHooks) {

@@ -1,16 +1,19 @@
-# TIA Gateway D
+# TIA Gateway D (v1.5.0)
 
-把 A / B 两套（预留 C）TIA Portal MCP 收进**一个** stdio MCP 服务器。宿主只认 D，D 内部按版本、工程后缀与环境能力路由。
+把 A / B / C / W 四套 TIA Portal MCP 收进**一个** stdio MCP 服务器，并内置完全离线的工程分析套件 `d_analyze`。宿主只认 D，D 内部按版本、工程后缀与环境能力路由。
 
 ```text
 AI 客户端（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / Codex / Gemini CLI / WorkBuddy / opencode / DeepSeek Harness）
         │  stdio (MCP)
         ▼
    ┌──────────┐
-   │    D     │  16 个 d_* 工具 + d_call 全量透传
+   │    D     │  17 个 d_* 工具（只读 11 个）+ d_call 全量透传 + 6 个 MCP Prompts
    └────┬─────┘
+        ├── 内置离线  d_analyze (audit / db_layout / impact / decode_xml / cpu_select / validate_spec)
         ├── A  tia-portal-mcp v1.4.1   HTTP 127.0.0.1:8000   47 工具            V15–V21.1
-        └── B  TIA_MCP_Delivery v2.7.11 stdio 子进程          238 工具(lite 65)   V20/V21
+        ├── B  TIA_MCP_Delivery v2.7.11 stdio 子进程          238 工具(lite 65)   V20/V21
+        ├── C  Czarnak tia-portal-mcp v4.5.0+ (可选自装)      21 工具(只读 9)     V21
+        └── W  asckye Workbench v4.1.2+ (可选自装)            288–519 工具        V14 SP1–V21
 ```
 
 零第三方 npm 依赖，仅需 Node 18+（包内自带 `runtime/node.exe`）。可旁挂官方只读文档服务器 `siemens-docs-mcp`（实时查询 `docs.tia.siemens.cloud`）与本地 Skills 互补。
@@ -21,21 +24,22 @@ AI 客户端（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / C
 
 D 把会话与事务护栏收进代码：切上游自动断开上一个受管会话、跨进程锁与失锁停机、8000 端口指纹守卫、只读硬门禁与绑定预设、`OUTCOME_UNKNOWN` 禁重放、SCL 删前备份与编译门回滚、收尾防脏保存，以及 UTF-8/BOM 编码与落盘校验兜底。
 
-## 模块结构（`1+10` 零第三方依赖）
+## 模块结构（`1+11` 零第三方依赖）
 
 - `gateway.js`：薄入口，唯一持有 `{ active, upstreams, callQueue }`、`buildTools` / `TOOLS` schema、`statusSnapshot`、`ensureUpstream` / `deactivate` / `setActive` / `callAnyTool`、轻处理器、MCP `tools/*` & `prompts/*` 调度，`module.exports` 透传纯函数供单测。
 - `lib/utils.js`：无状态常量与纯函数（`slug`、`stripRoot`、`writeBlockFile`、`compileHasErrors`、`normalizeBlockTarget`、`versionFromPath` 等；`collectBlockFiles` 支持超预算文档整项省略而非静默截断；`fail()` 自动挂接人工介入分类）。
-- `lib/upstreams.js`：`Upstream` / `HttpUpstream`（A）/ `StdioUpstream`（B/C，支持向 B 传播 `--read-only` 与 `TIA_MCP_READ_ONLY=1`）、`killTree` 与 `probePort8000` 端口指纹探测。
+- `lib/upstreams.js`：`Upstream` / `HttpUpstream`（A）/ `StdioUpstream`（B/C/W，向 B/W 传播 `--read-only` 与 `TIA_MCP_READ_ONLY=1`，向 C v4.5.0+ 传播 `--access-mode read-only`）、`killTree` 与 `probePort8000` 端口指纹探测。
 - `lib/lock.js`：`createLockManager`，管理 `active.lock`、`d.log` 审计与 `pending_recovery.json` 恢复挂起标记。
 - `lib/connect.js`：`probeLocalTia`（单次 PowerShell 零进程采集注册表/PublicAPI/Portal/Openness 组，缓存 60s）、`checkIntegrityAndAssemblies`（Windows Low 完整性级别与 Openness 程序集实体检验）、`TargetInvocationException` 瞬时忙 3×1.5s 重试、`routeCandidates`、`handleDoctor`、`handleVersions`、`handleConnect`。
-- `lib/blocks.js`：`handleReadBlock`（带 `diskVerification` 落盘检验与超限整项省略）、`handleWriteBlock`（支持 A/B 双上游 `lad-spec`、`.s7dcl` 静态防崩守卫、Phase 0 预检 + XML 备份 + `CompileAndDiagnosePlc` 编译门 + 自动 XML 回滚 Saga）、`runPlan`（带 `OUTCOME_UNKNOWN` 标志）与纯函数导出。
-- `lib/diag.js`：`d_diag` 统一诊断面板（TIA 在线状态探测 / 可选 PLC Web API `/api/jsonrpc` 含 `PlcProgram.Browse`·`PlcProgram.Read`·`Alarms.Browse` / `pending_recovery.json` 与 `d.log` 审计尾部及 `usageSummary` 调用统计）。
+- `lib/blocks.js`：`handleReadBlock`（带 `diskVerification` 落盘检验与超限整项省略）、`handleWriteBlock`（支持 A/B 双上游 `lad-spec`、`.s7dcl` 静态防崩守卫、Know-How/库实例/F-Safety(G5) 防覆写守卫、Phase 0 预检 + XML 备份 + `CompileAndDiagnosePlc` 编译门 + 自动 XML 回滚 Saga）、`runPlan`（带 `OUTCOME_UNKNOWN` 标志）与纯函数导出。
+- `lib/diag.js`：`d_diag` 统一诊断面板（TIA 在线状态探测 / 可选 PLC Web API `/api/jsonrpc` 含 `PlcProgram.Browse`·`PlcProgram.Read`·`Alarms.Browse` 及 IP 白名单守卫 / `pending_recovery.json` 与 `d.log` 审计尾部及 `usageSummary` 调用统计）。
 - `lib/user_actions.js`：结构化「人工介入」错误分类器（11 类 Openness 无法自动处理的场景，命中时附加 `needs_user_action: true` 与 `user_action.steps`）。
 - `lib/lad_builder.js`：LAD 紧凑规格编译器（`renderLadBlock` / `validateLadSpec`）与 `.s7dcl` 静态防崩溃守卫（`validateS7dclSource`，拦截自反馈 `wire#`、绝对地址 `%M0.0`、内联中文标题及缺失 `S7_Language`）。
-- `lib/safety.js`：只读模式（`--read-only` / `D_READ_ONLY=1` / `config.readOnly`）硬拦截与 `CallTool` 递归解包、绑定预设（`presets`）冲突检查、`OUTCOME_UNKNOWN` 禁重放判定、危险导出路径校验、以及 `.xml` / `.s7res` 落盘可读性检验。
-- `lib/prompts.js`：原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc`），供不含本地 Skills 的客户端通过 `prompts/list` 与 `prompts/get` 调用。
+- `lib/safety.js`：只读模式（`--read-only` / `D_READ_ONLY=1` / `config.readOnly`）硬拦截与 `CallTool` 递归解包、绑定预设（`presets`）冲突检查、在线/下载 IP 白名单（`allowedOnlineTargets` / `D_ALLOWED_ONLINE_TARGETS`）、`OUTCOME_UNKNOWN` 禁重放判定、危险导出路径校验、以及 `.xml` / `.s7res` 落盘可读性检验。
+- `lib/prompts.js`：原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc` / `tia_code_review` / `tia_handoff_deploy`），供不含本地 Skills 的客户端通过 `prompts/list` 与 `prompts/get` 调用。
+- `lib/analyzer.js`：完全离线只读工程分析套件 `d_analyze`（`audit` / `db_layout` / `impact` / `decode_xml` / `cpu_select` / `validate_spec`）。
 
-## 工具面（16 个）
+## 工具面（17 个，只读模式 11 个）
 
 | 工具 | 作用与关键参数 |
 |---|---|
@@ -54,7 +58,8 @@ D 把会话与事务护栏收进代码：切上游自动断开上一个受管会
 | `d_offline` | 转离线（`plc`） |
 | `d_download` | 下载到 PLC（缺网卡/IP 直接报错；A 需 `allow_physical_plc: true`；支持 `allow_cpu_stop`、`start_cpu_after_download` 及可选 `password` / `plc_master_secret_password` / `module_read_password` / `module_write_password` 透传，`confirm`） |
 | `d_finish` | 收尾三连：转离线 → 编译（`requireZeroErrors` 默认 `true`）→ 保存；存在 `pending_recovery.json` 时默认阻断保存（支持 `allow_dirty_save`） |
-| `d_diag` | 统一诊断面板：`mode`（`all` \| `online` \| `plc_web` \| `audit`）。聚合 (1) TIA 上游在线状态（已连接时）；(2) 可选 PLC Web API `https://<plc_ip>/api/jsonrpc`（显式传 `plc_ip` 才调用，支持 `username`/`password`/`allow_insecure_tls`/`buffer_count`/`language`，并扩展 `read_vars` 按符号直读优化 DB 变量、`browse_var` 浏览与 `include_alarms` 查报警）；(3) `pending_recovery.json` 与 `runtime/d.log` 哈希链完整性（`chainIntegrity`）、审计尾部及 `usageSummary`（`audit_limit`、`audit_event`）。无需先 `d_connect` |
+| `d_diag` | 统一诊断面板：`mode`（`all` \| `online` \| `plc_web` \| `audit`）。聚合 (1) TIA 上游在线状态（已连接时）；(2) 可选 PLC Web API `https://<plc_ip>/api/jsonrpc`（显式传 `plc_ip` 才调用且受 `allowedOnlineTargets` 约束，支持 `read_vars` / `browse_var` / `include_alarms`）；(3) `pending_recovery.json` 与 `runtime/d.log` 哈希链完整性（`chainIntegrity`）、审计尾部及 `usageSummary`。无需先 `d_connect` |
+| `d_analyze` | 完全离线只读分析套件（支持 `--read-only`）：`audit`（语义与安全审计）、`db_layout`（标准访问 DB 绝对偏移表）、`impact`（调用图与爆炸半径）、`decode_xml`（SimaticML `FlgNet` 折叠伪 SCL + `UId` 溯源）、`cpu_select`（S7-1200/1500 选型）、`validate_spec`（工程 Spec 规则 + G5 安全门控） |
 
 `d_call` 是全功能的保证，B 维持默认 **`lite` 档（65 个可见工具）**：不在 lite 档的绝大多数 L2 工具会通过 B 的 `CallTool` 转发；但 B 源码 `McpServer.ToolBridge.cs` 会拒绝经 `CallTool` 转发 `InvokeObject`/`InvokeService(..., allowWrite: true)`，且编译门始终使用 `lite` 档内置的 `CompileAndDiagnosePlc`。
 
@@ -89,11 +94,13 @@ D 把会话与事务护栏收进代码：切上游自动断开上一个受管会
 
 - `defaultVersion` — B 的默认运行时版本（`"20"` / `"21"`）
 - `readOnly`（可选）— 布尔值；设 `true`（或 `D_READ_ONLY=1` / `--read-only`）启动网关只读巡检模式
+- `allowedOnlineTargets`（可选）— IPv4 字符串数组（或环境变量 `D_ALLOWED_ONLINE_TARGETS="ip1,ip2"`）；非空时限制 `d_download` 与 `d_diag(plc_ip)` 目标 IP
 - `presets`（可选）— `{ "project_file_path": "...", "plc": "...", "export_dir": "..." }`：将 `project_file_path` / `plc` 从工具 schema 中移除并由网关硬注入，传入冲突值按 `preset_violation: true` 拒绝
 - `limits.maxItemChars`（可选）— 响应单文件字符上限（默认 `120000`，亦可用 `D_MAX_ITEM_CHARS` 覆盖），超限整项省略且不返回 `content_hash`
 - `upstreams.a` — HTTP 端口 8000 与 `spawn` 配置；可选 `"adoptExternal": true`（接管已有外部 MCP A）或 `"reclaimOrphan": true`
 - `upstreams.b.byVersion` — 按版本选 `runtime/v20` 或 `runtime/v21`（保持默认 `lite` 模式，不传 `--profile full`）
-- `upstreams.c.installed` — 装好 V21 + C 之后改成 `true`，命令为 `TiaMcpServer`
+- `upstreams.c.installed` — 装好 V21 + C (`Czarnak v4.5.0+`) 之后改成 `true`，命令为 `TiaMcpServer`
+- `upstreams.w.installed` — 装好 `asckye/automation-engineering-workbench v4.1.2+` 后改成 `true`，命令指向 `TiaMcp.FoundationHost.exe`
 - `preferences`（可选）— `{ "preferredLanguage": "LAD|SCL", "preferredBlock": "MAIN|FB_FC", "note": "..." }`，启动时动态注入 `d_connect` / `d_write_block` 的 `tools/list` 描述，便于不读 Skills 的宿主遵循工程规范
 
 `runtime/node.exe` 为随包携带的 Node 22，宿主不需要系统装 Node。可通过环境变量 `D_GATEWAY_CONFIG` 与 `D_RUNTIME_DIR` 覆盖配置与运行期目录（便于测试隔离）。

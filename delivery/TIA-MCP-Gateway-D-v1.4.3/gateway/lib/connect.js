@@ -122,7 +122,12 @@ function collectLocalUpstreamMeta(upstreams) {
     enabled: !!cUp,
     installed: !!(cUp && cUp.cfg && cUp.cfg.installed === true),
   };
-  return { bVariants, cStatus };
+  const wUp = upstreams && typeof upstreams.get === 'function' ? upstreams.get('w') : null;
+  const wStatus = {
+    enabled: !!wUp,
+    installed: !!(wUp && wUp.cfg && wUp.cfg.installed === true),
+  };
+  return { bVariants, cStatus, wStatus };
 }
 
 async function runWindowsZeroProcessProbe() {
@@ -267,7 +272,7 @@ async function probeLocalTia(upstreams, opts = {}) {
     }
   }
 
-  const { bVariants, cStatus } = collectLocalUpstreamMeta(upstreams);
+  const { bVariants, cStatus, wStatus } = collectLocalUpstreamMeta(upstreams);
   return {
     ...osProbe,
     source: 'local-zero-process',
@@ -275,6 +280,7 @@ async function probeLocalTia(upstreams, opts = {}) {
     probedAt: new Date(now).toISOString(),
     bVariants,
     cStatus,
+    wStatus,
   };
 }
 
@@ -333,6 +339,10 @@ function upstreamSupportsVersion(name, upstreams, major) {
   const cfg = up ? up.cfg : config.upstreams && config.upstreams[name];
   if (!cfg || cfg.enabled === false) return false;
   if (name === 'c') return cfg.installed === true;
+  if (name === 'w') {
+    if (cfg.installed !== true) return false;
+    return major >= 14 && major <= 21;
+  }
   if (name === 'b') {
     if (cfg.byVersion) return Boolean(cfg.byVersion[String(major)]);
     return true;
@@ -344,9 +354,9 @@ function upstreamSupportsVersion(name, upstreams, major) {
 function routeCandidates(major, probe, upstreams, opts = {}) {
   const { major: resolvedMajor } = resolveAutoVersion(major, probe, opts);
   let order;
-  if (resolvedMajor >= 21) order = ['c', 'b', 'a'];
-  else if (resolvedMajor === 20) order = ['b', 'a'];
-  else order = ['a'];
+  if (resolvedMajor >= 21) order = ['c', 'b', 'w', 'a'];
+  else if (resolvedMajor === 20) order = ['b', 'w', 'a'];
+  else order = ['a', 'w'];
 
   return order.filter((name) => upstreamSupportsVersion(name, upstreams, resolvedMajor));
 }
@@ -707,7 +717,17 @@ function createConnectHandlers(ctx) {
     report.checks.push({
       name: 'upstream-c',
       ok: !!cCfg && cCfg.cfg.installed === true,
-      detail: cCfg && cCfg.cfg.installed ? '已启用' : '未安装（需 TIA V21 + dotnet tool install -g TiaMcpServer）',
+      detail: cCfg && cCfg.cfg.installed ? '已启用 (Czarnak v4.5.0+)' : '未安装（需 TIA V21 + dotnet tool install -g TiaMcpServer）',
+    });
+
+    const wCfg = upstreams.get('w');
+    report.checks.push({
+      name: 'upstream-w',
+      ok: !!wCfg && wCfg.cfg.installed === true,
+      detail:
+        wCfg && wCfg.cfg.installed
+          ? '已启用 (asckye Automation Engineering Workbench v4.x)'
+          : '未安装（可选：需自行安装 asckye/automation-engineering-workbench v4.1.2+ 并配置 TiaMcp.FoundationHost.exe）',
     });
 
     const secChecks = await runIntegrityAndAssemblies(upstreams, local);
@@ -763,7 +783,9 @@ function createConnectHandlers(ctx) {
       report.routing = null;
     }
 
-    const requiredChecks = report.checks.filter((c) => c.name !== 'upstream-c' && c.name !== 'running-portals');
+    const requiredChecks = report.checks.filter(
+      (c) => c.name !== 'upstream-c' && c.name !== 'upstream-w' && c.name !== 'running-portals'
+    );
     report.ok = report.ok && requiredChecks.every((c) => c.ok);
     return ok(report);
   }
@@ -993,11 +1015,12 @@ function createConnectHandlers(ctx) {
         detail: resOk ? rawDetail : formatBusyRetryHint(rawDetail, attempts),
         ...(attempts > 1 ? { connectAttempts: attempts } : {}),
       };
-    } else if (target === 'b') {
+    } else if (target === 'b' || target === 'w') {
       detail = await connectB(up, args.project_file_path, { onStage: setStage, plcName: args.plc_name });
     } else {
       setStage('open_project');
-      if (args.project_file_path) {
+      const readOnlyActive = typeof ctx.isReadOnly === 'function' ? ctx.isReadOnly() : false;
+      if (args.project_file_path && !readOnlyActive) {
         const r = await up.callTool('open_project', { projectPath: args.project_file_path }, 900000);
         if (!isToolFailure(r)) {
           detail = { ok: true, via: 'open_project', detail: textOf(r).slice(0, 3000) };
@@ -1006,7 +1029,8 @@ function createConnectHandlers(ctx) {
           detail = { ok: !isToolFailure(r2), via: 'bind_project', detail: textOf(r2).slice(0, 3000) };
         }
       } else {
-        const r = await up.callTool('bind_project', {}, 300000);
+        const bindArgs = args.project_file_path ? { projectPath: args.project_file_path } : {};
+        const r = await up.callTool('bind_project', bindArgs, 300000);
         detail = { ok: !isToolFailure(r), via: 'bind_project', detail: textOf(r).slice(0, 3000) };
       }
     }

@@ -542,6 +542,10 @@ Openness 对 CPU「防护与安全」页面仅暴露有限动态属性（不得�
    - 不要把 `string[]` 直接赋给 `Trigger.Tags`，会导致 HMI 编译报 `"The configured tag is invalid"`（应按官方对象/脚本触发模式绑定）。
    - `HmiTouchArea` 在运行时只触发 `GestureDetected` 事件而非标准点击事件，交互点按区优先使用近透明矩形/标准按钮方案。
    - 走网关 D 建 Unified 画面时，优先通过 `d_call` 调用上游 B 内置的 59 个 HMI 工具（如 `ApplyUnifiedHmiScreenDesignJson`、`EnsureUnifiedHmiScreenItem`、`EnsureUnifiedHmiDiscreteAlarm`、`CompileAndDiagnoseHmi`），勿手搓未验证 XML。
+7. **Gateway D v1.5.0 离线分析与安全护栏（无需连 TIA）**：
+   - 非优化标准访问 DB 偏移计算：先导出 DB 及关联 UDT，调用 `d_analyze(action: "db_layout")` 生成 `DBn.DBX/DBB/DBW/DBD` 偏移表（优化访问 DB 会 fail-closed 拒绝）。
+   - SimaticML LAD/FBD XML 可读化：调用 `d_analyze(action: "decode_xml")` 折叠成带 `UId` 溯源的伪 SCL；任何 `unfoldedParts` 必须回查原 XML。
+   - 写块前离线自检：调用 `d_analyze(action: "audit")` 提前拦截 `stateful-on-temp`（定时器/边沿放 `VAR_TEMP`）、`state-machine-deadend` 与双线圈覆盖；F-Safety 安全块受 G5 门控默认禁改（除非人工确认 `allow_safety_overwrite: true`）。
 
 ## 12. 来源说明
 
@@ -549,5 +553,6 @@ Openness 对 CPU「防护与安全」页面仅暴露有限动态属性（不得�
 - `[B]` TIA_MCP_Delivery v2.7.11 的 `skill/SKILL.md` 与 `CHANGELOG.md`
 - `[Siemens]` `siemens/tia-portal-ai-extensions`（MIT，基于 V21 的 32 个 Openness SKILL.md 精华摘录）
 - `[实测]` 在本机 `D:\TIA_Portal_v20` 上核对目录结构、程序集名与版本号
+- `[生态融合]` `asckye/automation-engineering-workbench` v4.1.2、`Czarnak/simaticml-decoder`、`Czarnak/totally-integrated-claude`、`renanlido/tia-harness`、`BetterTIA/watch`（均 MIT）
 
 本文件不覆盖 V21 的差异（V21 请直接看 B 的 SKILL.md），也不替代西门子官方文档。

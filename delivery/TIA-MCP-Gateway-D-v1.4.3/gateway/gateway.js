@@ -1,15 +1,15 @@
 #!/usr/bin/env node
 'use strict';
 /*
- * TIA Gateway D — 把 A / B / C 三套 TIA Portal MCP 收进一个 stdio MCP 服务器。
+ * TIA Gateway D — 把 A / B / C / W 四套 TIA Portal MCP 收进一个 stdio MCP 服务器，并内置离线分析套件 d_analyze。
  *
  * 设计要点：
- *  - 对宿主只暴露一套小工具面（d_*），全量能力通过 d_call 透传。
+ *  - 对宿主只暴露一套小工具面（d_*，共 17 个，只读模式下 11 个），全量能力通过 d_call 透传。
  *  - 独占：同一时刻只允许一个网关进程连 TIA，切换前自动断开上一个。
- *  - 自管生命周期：A 的 HTTP 服务由网关拉起，B/C 用 stdio 子进程，退出时统一回收。
- *  - 版本路由：V15–V19 只能走 A；V20/V21 优先 B；V21 且装了 C 才放开 C。
+ *  - 自管生命周期：A 的 HTTP 服务由网关拉起，B/C/W 用 stdio 子进程，退出时统一回收。
+ *  - 版本路由：V15–V19 走 A；V20/V21 优先 B；V21 且装了 C 才放开 C；装了 W（asckye v4.x）可覆盖 V14 SP1–V21。
  *
- * 模块结构（1+10 零第三方依赖）：
+ * 模块结构（1+11 零第三方依赖）：
  *  - gateway.js          薄入口：状态持有（active/upstreams/callQueue）、TOOLS、轻量处理器与 MCP 调度
  *  - lib/utils.js        无状态常量与纯函数
  *  - lib/upstreams.js    HTTP / stdio 上游客户端与进程树回收
@@ -19,8 +19,9 @@
  *  - lib/diag.js         统一诊断面板（online / PLC Web API / d.log 审计）
  *  - lib/user_actions.js 结构化人工介入错误分类器
  *  - lib/lad_builder.js  LAD JSON -> .s7dcl 编译器与防崩静态守卫
- *  - lib/safety.js       只读模式、绑定预设、OUTCOME_UNKNOWN、危险路径与落盘校验
+ *  - lib/safety.js       只读模式、绑定预设、在线 IP 白名单、OUTCOME_UNKNOWN、危险路径与落盘校验
  *  - lib/prompts.js      标准 MCP Workflow Prompts（prompts/list, prompts/get）
+ *  - lib/analyzer.js     离线工程分析套件（audit / db_layout / impact / decode_xml / cpu_select / validate_spec）
  */
 
 const {
@@ -101,11 +102,23 @@ const {
   validateSafeOutputPath,
   checkCallOutputPaths,
   verifyExportedFiles,
+  normalizeAllowedOnlineTargets,
+  checkOnlineTargetAllowed,
 } = require('./lib/safety');
 const { listPrompts, getPrompt } = require('./lib/prompts');
+const {
+  auditPlcCode,
+  computeDbLayout,
+  analyzeReferencesAndImpact,
+  decodeSimaticMl,
+  selectSiemensCpu,
+  validateProjectSpec,
+  handleAnalyze,
+} = require('./lib/analyzer');
 
 const READ_ONLY = isReadOnlyMode(config, process.env, process.argv);
 const PRESETS = normalizePresets(config);
+const ALLOWED_ONLINE_TARGETS = normalizeAllowedOnlineTargets(config, process.env);
 
 /* ------------------------------------------------------------------ */
 /* 网关状态与锁管理器                                                  */
@@ -155,10 +168,11 @@ async function ensureUpstream(name, version) {
   const up = upstreams.get(name);
   if (!up) throw new Error(`未知上游 "${name}"，可用：${[...upstreams.keys()].join(', ')}`);
   if (up.cfg.installed === false) {
-    throw new Error(
-      `上游 ${name} 未安装：${up.cfg.label || name}。` +
-        `C 需要本机安装 TIA Portal V21，并用 dotnet tool install -g TiaMcpServer 安装服务端。`
-    );
+    const installHint =
+      name === 'w'
+        ? 'W 需要自行下载安装 asckye/automation-engineering-workbench v4.1.2+，并在 d.config.json 将 upstreams.w.installed 设为 true 且配置 TiaMcp.FoundationHost.exe 路径。'
+        : 'C 需要本机安装 TIA Portal V21，并用 dotnet tool install -g TiaMcpServer 安装服务端。';
+    throw new Error(`上游 ${name} 未安装：${up.cfg.label || name}。${installHint}`);
   }
   try {
     await up.ensure(version);
@@ -173,7 +187,7 @@ async function deactivate(name, timeoutMs = 120000) {
   const up = upstreams.get(name);
   if (!up || !up.ready) return null;
   if (up.external) return `${name} 为外部接管会话，跳过断开/停进程`;
-  const disconnectTool = { a: 'disconnect_tia', b: 'Disconnect', c: 'close_project' }[name];
+  const disconnectTool = { a: 'disconnect_tia', b: 'Disconnect', c: 'close_project', w: 'Disconnect' }[name];
   if (!disconnectTool || !up.hasTool(disconnectTool)) return null;
   try {
     const args = name === 'a' ? { close_portal: false } : {};
@@ -213,8 +227,8 @@ async function setActive(name, version) {
  */
 async function callAnyTool(up, tool, args, timeoutMs) {
   if (up.hasTool(tool)) return up.callTool(tool, args, timeoutMs);
-  if (up.name === 'b' && up.hasTool('CallTool')) {
-    log(`B 的 ${tool} 不在 lite 档，改用 CallTool 转发`);
+  if ((up.name === 'b' || up.name === 'w') && up.hasTool('CallTool')) {
+    log(`${up.name.toUpperCase()} 的 ${tool} 不在 lite 档，改用 CallTool 转发`);
     return up.callTool('CallTool', { name: tool, argumentsJson: JSON.stringify(args) }, timeoutMs);
   }
   throw new Error(`上游 ${up.name} 没有工具 ${tool}`);
@@ -273,10 +287,10 @@ function buildTools(cfg = config, opts = {}) {
     },
     {
       name: 'd_use',
-      description: '强制切换当前独占的上游（a/b/c）。会自动断开上一个，避免两个进程同时占用 TIA Openness 会话。',
+      description: '强制切换当前独占的上游（a/b/c/w）。会自动断开上一个，避免两个进程同时占用 TIA Openness 会话。',
       inputSchema: {
         type: 'object',
-        properties: { server: { type: 'string', enum: ['a', 'b', 'c'] } },
+        properties: { server: { type: 'string', enum: ['a', 'b', 'c', 'w'] } },
         required: ['server'],
         additionalProperties: false,
       },
@@ -284,11 +298,11 @@ function buildTools(cfg = config, opts = {}) {
     {
       name: 'd_list_tools',
       description:
-        '列出某个上游的工具。B 上带 filter 时会同时查 lite 档和全量 238 个（走 FindTools），不会漏掉 L2 工具。',
+        '列出某个上游的工具。B/W 上带 filter 时会同时查 lite 档和全量工具（走 FindTools），不会漏掉 L2 工具。',
       inputSchema: {
         type: 'object',
         properties: {
-          server: { type: 'string', enum: ['a', 'b', 'c'] },
+          server: { type: 'string', enum: ['a', 'b', 'c', 'w'] },
           filter: { type: 'string' },
           limit: { type: 'integer', minimum: 1, maximum: 300 },
         },
@@ -299,11 +313,11 @@ function buildTools(cfg = config, opts = {}) {
     {
       name: 'd_call',
       description:
-        '透传调用任意上游的任意工具，保证 ABC 有的能力 D 全有。B 上不在 lite 档的工具会自动走 CallTool 转发。不确定工具名时先 d_list_tools。',
+        '透传调用任意上游的任意工具，保证 A/B/C/W 有的能力 D 全有。B/W 上不在 lite 档的工具会自动走 CallTool 转发。不确定工具名时先 d_list_tools。',
       inputSchema: {
         type: 'object',
         properties: {
-          server: { type: 'string', enum: ['a', 'b', 'c'] },
+          server: { type: 'string', enum: ['a', 'b', 'c', 'w'] },
           tool: { type: 'string' },
           arguments: { type: 'object' },
           timeoutMs: { type: 'integer', minimum: 1000, maximum: 3600000 },
@@ -396,6 +410,10 @@ function buildTools(cfg = config, opts = {}) {
           allow_library_instance_overwrite: {
             type: 'boolean',
             description: '是否显式允许覆写受控库类型实例（Library Type Instance，默认 false 拦截）',
+          },
+          allow_safety_overwrite: {
+            type: 'boolean',
+            description: '是否显式允许覆写 F-Safety 功能安全块（F_LAD/F_FBD/F_DB，默认按 G5 安全门控拦截）',
           },
           allow_ob_source: {
             type: 'boolean',
@@ -524,6 +542,56 @@ function buildTools(cfg = config, opts = {}) {
         additionalProperties: false,
       },
     },
+    {
+      name: 'd_analyze',
+      description:
+        '完全离线只读的 PLC 工程分析套件（无需连接 TIA）：' +
+        'audit（SCL/S7DCL/XML 静态安全与语义审计：stateful-on-temp、state-machine-deadend、无界循环、双线圈等）；' +
+        'db_layout（计算非优化标准访问全局 DB 绝对地址 DBn.DBX/DBB/DBW/DBD 偏移表）；' +
+        'impact（多文件调用图与变更影响半径分析）；' +
+        'decode_xml（将 SimaticML LAD/FBD FlgNet XML 折叠解码为带 UId 溯源的可读伪 SCL）；' +
+        'cpu_select（S7-1200/1500 CPU 离线选型与 MLFB TypeIdentifier）；' +
+        'validate_spec（工程 JSON 规格校验与 G5 F-Safety 安全门控）。',
+      inputSchema: {
+        type: 'object',
+        properties: {
+          action: {
+            type: 'string',
+            enum: ['audit', 'db_layout', 'impact', 'decode_xml', 'cpu_select', 'validate_spec'],
+            description: '分析动作',
+          },
+          content: { type: 'string', description: '源码/XML/Spec JSON 文本（audit / db_layout / decode_xml / validate_spec）' },
+          file_path: { type: 'string', description: '单个文件或目录绝对路径（audit / impact / decode_xml）' },
+          dir: { type: 'string', description: '待扫描的导出目录路径（audit / impact）' },
+          files: {
+            type: 'array',
+            description: '文件列表 [{ path, content? }] 或路径数组（audit / impact）',
+            items: { type: ['string', 'object'] },
+          },
+          format: { type: 'string', enum: ['scl', 's7dcl', 'xml'], description: '可选：强制指定内联 content 格式' },
+          rules: { type: 'array', items: { type: 'string' }, description: 'audit 可选启用规则过滤' },
+          target: { type: 'string', description: 'impact 目标块名或符号名（如 FB_Motor / DB_HMI）' },
+          udtContents: {
+            type: 'array',
+            items: { type: 'string' },
+            description: 'db_layout 可选附属 UDT 源码/XML 数组',
+          },
+          dbNumber: { type: 'integer', description: 'db_layout 目标 DB 编号（默认 1 或从 XML 读取）' },
+          io_count: { type: 'integer', description: 'cpu_select 估算 I/O 点数' },
+          safety: { type: 'boolean', description: 'cpu_select 是否需要 F-Safety 功能安全' },
+          motion_axes: { type: 'integer', description: 'cpu_select 运动控制轴数' },
+          redundancy: { type: 'string', enum: ['none', 'R', 'H'], description: 'cpu_select 冗余需求' },
+          pn_ports: { type: 'integer', description: 'cpu_select 最少 PROFINET 接口数' },
+          memory_kb: { type: 'integer', description: 'cpu_select 最小工作内存 KB' },
+          web_api: { type: 'boolean', description: 'cpu_select 是否要求支持 PLC Web API /api/jsonrpc' },
+          compact: { type: 'boolean', description: 'cpu_select 是否优先紧凑型 S7-1200' },
+          spec: { type: 'object', description: 'validate_spec 待校验的工程 JSON 对象' },
+          spec_path: { type: 'string', description: 'validate_spec 待校验的 JSON 文件路径' },
+        },
+        required: ['action'],
+        additionalProperties: false,
+      },
+    },
   ];
 
   const plcLockedTools = new Set([
@@ -635,8 +703,8 @@ async function handleListTools(args = {}) {
     })),
   };
 
-  // B 上额外查全量 238 个，避免"列表里没有 = 做不到"
-  if (name === 'b' && filter && up.hasTool('FindTools')) {
+  // B/W 上额外查全量工具，避免"列表里没有 = 做不到"
+  if ((name === 'b' || name === 'w') && filter && up.hasTool('FindTools')) {
     try {
       const found = await up.callTool('FindTools', { query: args.filter, limit }, 120000);
       result.fullRoster = textOf(found).slice(0, 6000);
@@ -731,7 +799,7 @@ async function handleTree() {
   if (!active) return fail('还没有活动上游，先 d_connect');
   ensureLockOwnership();
   const up = await ensureUpstream(active);
-  const tool = { a: 'get_plc_inventory', b: 'GetProjectTree', c: 'browse_project_tree' }[active];
+  const tool = { a: 'get_plc_inventory', b: 'GetProjectTree', c: 'browse_project_tree', w: 'GetProjectTree' }[active];
   if (!tool || !up.hasTool(tool)) return fail(`上游 ${active} 没有工程树工具`);
   return up.callTool(tool, {}, 300000);
 }
@@ -745,7 +813,7 @@ async function handleCompile(args) {
     if (args.plc) a.plc_name = args.plc;
     return up.callTool('compile_plc', a, 900000);
   }
-  if (active === 'b') {
+  if (active === 'b' || active === 'w') {
     return up.callTool('CompileAndDiagnosePlc', { softwarePath: args.plc || 'PLC' }, 900000);
   }
   // C 的参数名是 plcName，不是 plc（StrictArgumentsTool 会拒绝未知参数）
@@ -769,7 +837,7 @@ async function handleSave(args = {}) {
   }
   const up = await ensureUpstream(active);
   if (active === 'a') return up.callTool('save_project', { confirm_save: true }, 600000);
-  if (active === 'b') return up.callTool('SaveProject', {}, 600000);
+  if (active === 'b' || active === 'w') return up.callTool('SaveProject', {}, 600000);
   return up.callTool('save_project', {}, 600000);
 }
 
@@ -778,14 +846,14 @@ async function handleOffline(args) {
   ensureLockOwnership();
   const up = await ensureUpstream(active);
   if (active === 'a') return up.callTool('go_offline', args.plc ? { plc_name: args.plc } : {}, 300000);
-  if (active === 'b') return up.callTool('GoOffline', { softwarePath: args.plc || 'PLC' }, 300000);
+  if (active === 'b' || active === 'w') return up.callTool('GoOffline', { softwarePath: args.plc || 'PLC' }, 300000);
   return fail('C 没有离线概念（它不提供在线/下载）');
 }
 
 async function handleDownload(args) {
   if (!active) return fail('还没有活动上游，先 d_connect');
   ensureLockOwnership();
-  if (active === 'c') return fail('C 不提供下载能力，请切到 a 或 b');
+  if (active === 'c') return fail('C 不提供下载能力，请切到 a / b / w');
   const missing = ['pc_interface_name', 'target_interface'].filter((k) => !args[k]);
   if (missing.length) {
     return fail(
@@ -794,6 +862,12 @@ async function handleDownload(args) {
     );
   }
   if (args.confirm !== true) return fail('下载是破坏性操作，必须显式传 confirm: true。');
+  const allowedList = normalizeAllowedOnlineTargets(config, process.env);
+  const ipGate = checkOnlineTargetAllowed(args.target_interface, allowedList);
+  if (!ipGate.allowed) {
+    audit({ event: 'download', ok: false, blocked: 'online_target_blocked', target: args.target_interface });
+    return fail(ipGate.reason, ipGate);
+  }
   const up = await ensureUpstream(active);
 
   if (active === 'a') {
@@ -928,6 +1002,7 @@ const { handleDoctor, handleVersions, handleConnect } = createConnectHandlers({
   audit,
   readPendingRecovery,
   clearPendingRecovery,
+  isReadOnly: () => READ_ONLY,
 });
 
 const { handleReadBlock, handleWriteBlock } = createBlockHandlers({
@@ -954,6 +1029,7 @@ const handleDiag = createDiagHandler({
   readPendingRecovery,
   LOG_PATH,
   audit,
+  getAllowedOnlineTargets: () => normalizeAllowedOnlineTargets(config, process.env),
 });
 
 /* ------------------------------------------------------------------ */
@@ -981,6 +1057,7 @@ const handlers = {
   d_write_block: handleWriteBlock,
   d_doctor: handleDoctor,
   d_diag: handleDiag,
+  d_analyze: handleAnalyze,
 };
 
 function enqueueToolCall(task) {
@@ -1003,13 +1080,14 @@ async function handleMessage(msg) {
           capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
           serverInfo: { name: 'tia-gateway-d', version: VERSION },
           instructions:
-            '这是 TIA Portal 统一网关 D，背后是 A(v1.4.1) / B(v2.7.11) / C(Czarnak) 三套 MCP。' +
+            '这是 TIA Portal 统一网关 D v1.5.0，背后支持 A(v1.4.1) / B(v2.7.11) / C(Czarnak v4.5.0+) / W(asckye v4.1.2+) 四套 MCP，并内置完全离线的 d_analyze 套件。' +
             '规则：先 d_status 看状态，再 d_connect 按版本自动路由（传工程路径会按 .ap20/.ap21 后缀推断版本）；' +
-            '全量能力用 d_list_tools + d_call 透传，B 上不在 lite 档的工具会自动走 CallTool 转发。' +
+            '全量能力用 d_list_tools + d_call 透传，B/W 上不在 lite 档的工具会自动走 CallTool 转发。' +
+            '离线静态审计、DB 偏移布局、影响面分析、SimaticML 解码、CPU 选型与 Spec 校验请用 d_analyze。' +
             '同一时刻只允许一个网关进程连 TIA，锁被占用时会明确报错。' +
             '任何工具返回 needs_user_action=true 时，必须立即停止重试，把 user_action.steps 原样告知用户并等待确认，绝不猜密码或自动点击安全弹窗。' +
             '收尾固定用 d_finish（离线→编译 0 错→保存），编译判据是结构化的。' +
-            '下载、删除、写在线值必须由用户明确给出参数，网关不会猜网卡/IP。' +
+            '下载、删除、写在线值及 F-Safety 安全块覆盖必须由用户明确确认并给齐参数，网关不会猜网卡/IP。' +
             (READ_ONLY ? ' 【只读模式已激活】当前禁止任何写块、编译、保存、离线、下载与变更类透传操作。' : ''),
         },
       });
@@ -1211,9 +1289,18 @@ if (require.main === module) {
     validateSafeOutputPath,
     checkCallOutputPaths,
     verifyExportedFiles,
+    normalizeAllowedOnlineTargets,
+    checkOnlineTargetAllowed,
     listPrompts,
     getPrompt,
     resolveMaxItemChars,
     computeFilesHash,
+    auditPlcCode,
+    computeDbLayout,
+    analyzeReferencesAndImpact,
+    decodeSimaticMl,
+    selectSiemensCpu,
+    validateProjectSpec,
+    handleAnalyze,
   };
 }

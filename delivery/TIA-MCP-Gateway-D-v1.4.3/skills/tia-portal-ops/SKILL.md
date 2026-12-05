@@ -1,40 +1,41 @@
 ---
 name: tia-portal-ops
-description: 本机三套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.11 238工具全量 / C=Czarnak 21工具批量+内容哈希）的统一操作规则、选型决策、工具映射与冲突裁决。任何涉及博途、TIA Portal、S7-1200/1500、WinCC、PLC 程序读写编译下载的任务，先按本规则选服务器、再按铁律执行；查官方文档可配合旁挂的 siemens-docs-mcp。
+description: 本机四套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.11 238工具全量 / C=Czarnak v4.5.0+ 21工具批量+内容哈希 / W=asckye v4.1.2+ V14SP1-V21工作台）与内置离线套件 d_analyze 的统一操作规则、选型决策、工具映射与冲突裁决。任何涉及博途、TIA Portal、S7-1200/1500、WinCC、PLC 程序读写编译下载或离线审计的任务，先按本规则选工具、再按铁律执行；查官方文档可配合旁挂的 siemens-docs-mcp。
 ---
 
-# TIA Portal MCP 统一操作规则（三服务器版）
+# TIA Portal MCP 统一操作规则（网关 D v1.5.0）
 
-三套 MCP 设计哲学完全不同，规则互相冲突。本文件是**唯一裁决层**：
+多套上游 MCP 设计哲学不同，本文件是**唯一裁决层**：
 先按 §2 选服务器，再守 §3 铁律，工具名查 §7，冲突查 §8。
 
 ## 0. 现在只有一个入口：网关 D
 
-已接入宿主默认挂载统一网关 **D**（`1+10` 零第三方依赖架构：`<交付包>/gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts}.js`），
-D 内部再路由到 A/B/C。所以实际调用的是 `d_*` 这 16 个工具（只读模式下暴露 10 个），另暴露 4 个原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc`），并与旁挂的官方只读文档服务器 `siemens-docs`（`search_docs` / `read_page` / `get_toc` / `list_publications`）互补。
+已接入宿主默认挂载统一网关 **D**（`1+11` 零第三方依赖架构：`<交付包>/gateway/gateway.js` + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts,analyzer}.js`），
+D 内部再路由到 A/B/C/W。所以实际调用的是 `d_*` 这 **17** 个工具（只读模式下暴露 **11** 个），另暴露 **6** 个原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc` / `tia_code_review` / `tia_handoff_deploy`），并与旁挂的官方只读文档服务器 `siemens-docs`（`search_docs` / `read_page` / `get_toc` / `list_publications`，支持紧凑引用 `tia:<mapId>/<contentId>`、`iox:...` 与 `scope` 参数）互补。
 
 ```text
 d_status      看上游启动态、独占锁、external 接管标记与 pendingRecovery 告警
-d_doctor      体检：锁 / pending_recovery / 端口 8000 / 零进程 TIA 探测 / Openness 组 / 完整性级别与程序集 / B·C（deep:true 才实起 A）
+d_doctor      体检：锁 / pending_recovery / 端口 8000 / 零进程 TIA 探测 / Openness 组 / 完整性级别与程序集 / B·C·W（deep:true 才实起 A）
 d_versions    零进程探测本机已装 TIA 版本与路由建议（refresh 跳过 60s 缓存）
+d_use         强制切上游（a/b/c/w，自动断开上一个受管会话，不杀外部接管会话）
 d_connect     按版本/.apXX 自动路由并连接（OpenProject 前 B 基础设施失败保锁回落 A；TargetInvocationException 瞬时忙自动 3×1.5s 重试；fallback:false 可禁）
-d_use         强制切上游（自动断开上一个受管会话，不杀外部接管会话）
 d_tree        工程结构
 d_read_block  读块（返回 content_hash 乐观并发锁指纹 + diskVerification 落盘检验；超 maxItemChars 整项省略且 content_hash=null；B 默认 DescribeBlockLogic；s7dcl 自动查子组；xml 不传 group 仅查根目录；V20 SCL 失败可传 fallback_to_xml:true 回退 xml）
-d_write_block 写块（自动处理 BOM，默认只出计划；支持 edits 局部手术式补丁与 unified diff、read_back:true 写后回读对比、Know-How/库实例防误覆写守卫；支持 expected_hash 乐观并发校验——取自 content_hash 或 "absent"，不匹配按 state_changed 拒写，成功返回 written_source_hash/written_hash；lad-spec 同时支持 A/B，.s7dcl/lad-spec 内置 wire# 自反馈防崩溃与 % 绝对地址校验；B .scl confirm:true 走 XML 备份+CompileAndDiagnosePlc+回滚 Saga）
-d_compile     编译并返回诊断（B 走 CompileAndDiagnosePlc）
+d_write_block 写块（自动处理 BOM，默认只出计划；支持 edits 局部手术式补丁与 unified diff、read_back:true 写后回读对比、Know-How/库实例/F-Safety(G5) 防误覆写守卫；支持 expected_hash 乐观并发校验——取自 content_hash 或 "absent"，不匹配按 state_changed 拒写，成功返回 written_source_hash/written_hash；lad-spec 同时支持 A/B，.s7dcl/lad-spec 内置 wire# 自反馈防崩溃与 % 绝对地址校验；B .scl confirm:true 走 XML 备份+CompileAndDiagnosePlc+回滚 Saga）
+d_compile     编译并返回诊断（B/W 走 CompileAndDiagnosePlc）
 d_save        保存（遇 pending_recovery.json 默认阻断；支持 allow_dirty_save / clear_pending_recovery）
 d_offline     转离线
-d_download    下载（缺参数直接报错，不猜；A 上 V15–V20 填 PLC IP、V21 填接口名；B 上固定映射 targetIpAddress，V20/V21 一律填 PLC IP；支持可选密码透传）
+d_download    下载（缺参数直接报错，不猜；受 allowedOnlineTargets / D_ALLOWED_ONLINE_TARGETS IP 白名单约束；A 上 V15–V20 填 PLC IP、V21 填接口名；B 上固定映射 targetIpAddress，V20/V21 一律填 PLC IP；支持可选密码透传）
 d_finish      收尾三连（转离线→编译 0 错→保存；遇 pending_recovery.json 默认阻断，支持 allow_dirty_save）
 d_call        任意上游任意工具透传（支持 timeoutMs 与 retries 退避，但写工具遇超时/断连触发 OUTCOME_UNKNOWN 禁重放；拦危险导出路径；自动剥离 A archive_project 双后缀并附着人工指引）
-d_list_tools  查某上游可见工具（B 带 filter 时同步查全量 238 工具）
-d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在线状态（已连接时）+ 可选 PLC Web API（/api/jsonrpc，需显式传 plc_ip，支持 read_vars/browse_var/include_alarms）+ pending_recovery.json 与 d.log 哈希链完整性（chainIntegrity）及审计尾部/usageSummary；无需先 d_connect
+d_list_tools  查某上游可见工具（B/W 带 filter 时同步查全量工具）
+d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在线状态（已连接时）+ 可选 PLC Web API（/api/jsonrpc，需显式传 plc_ip 且受白名单保护，支持 read_vars/browse_var/include_alarms）+ pending_recovery.json 与 d.log 哈希链完整性（chainIntegrity）及审计尾部/usageSummary；无需先 d_connect
+d_analyze     离线只读分析套件（无需连 TIA，支持 --read-only）：audit（SCL/S7DCL/XML 语义安全审计）、db_layout（非优化标准 DB 绝对偏移表）、impact（离线调用图与爆炸半径）、decode_xml（SimaticML LAD/FBD 折叠伪 SCL + UId 溯源）、cpu_select（S7-1200/1500 选型）、validate_spec（Spec 规则 + G5 安全校验）
 ```
 
 要点：
 
-- **只读模式与绑定预设**：启动参数 `--read-only`、环境变量 `D_READ_ONLY=1` 或配置 `readOnly:true` 会激活全栈只读保护（隐藏 6 个写工具、`d_call` 拦截写透传、向 B 传播 `--read-only` / `TIA_MCP_READ_ONLY=1`）。`d.config.json` 中配 `presets: { project_file_path, plc, export_dir }` 可锁定工程与 PLC 目标参数（从 schema 移除且传入冲突值拒写）。
+- **只读模式、绑定预设与在线目标白名单**：启动参数 `--read-only`、环境变量 `D_READ_ONLY=1` 或配置 `readOnly:true` 会激活全栈只读保护（隐藏 6 个写工具、保留 `d_analyze` 等 11 个只读工具、`d_call` 拦截写透传、向 B/W 传播 `--read-only` / `TIA_MCP_READ_ONLY=1`、向 C v4.5.0+ 传播 `--access-mode read-only`）。`d.config.json` 中配 `presets: { project_file_path, plc, export_dir }` 可锁定工程与 PLC 目标参数；配 `allowedOnlineTargets: [...]`（或环境变量 `D_ALLOWED_ONLINE_TARGETS`）可把 `d_download` 与 `d_diag(plc_ip)` 限制在白名单 IPv4 内。
 - **人工介入分流（`needs_user_action`）与 `OUTCOME_UNKNOWN`**：命中证书信任、机密组态密码、Openness 授权、网卡别名、已在线操作、TIA 瞬时忙（`TargetInvocationException`）、Low 完整性级别（`0x80131515`）或 `rc=20` 改 IP 时，网关会在错误体自动附带 `needs_user_action: true` 与 `user_action.steps`。若写操作因超时/断连返回 `outcome_unknown: true, retry_prohibited: true`，**严禁自动重试**，必须先读回实际状态。遇到 `needs_user_action` 同理立即停止重试并原样告知用户。
 
 - **体检零拉起 & 端口 8000 守卫**：`d_doctor` 与 `d_versions` 默认不拉起 A/B（需实起 A 才传 `deep:true`，查外部 MCP `serverInfo` 传 `with_server_info:true`）。端口 8000 被外部进程占用时默认 **fail-closed 拒绝静默接管**；仅当 `d.config.json` 中 `upstreams.a.adoptExternal:true`（或 `reclaimOrphan:true`）时接管并标 `external:true`（断开/退出绝不 `killTree` 外部服务）。
@@ -44,7 +45,7 @@ d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在�
 - **PLCSIM Advanced V7.0 仿真独立于网关 D**：`d_*` 不含虚拟 PLC 启停工具；若在源码仓配合 `plcsim-adv-bridge` 使用（CLI / `--mcp` 13 工具，kebab-case 字符串参数），需有 `--mcp` 或 PLCSIM GUI 常驻持有 `SimulationRuntimeManager`，否则短生命周期 CLI 退出后实例丢失且 `networkMode` 退回 `Softbus`。S7 102（`Sharp7`）读 DB 需 `TCPIPSingleAdapter` + 非优化 DB + `Put/Get`；注意规避宿主机 `192.168.0.0/24` 网卡冲突、APIPA 网卡改静态网段需管理员 UAC 提权，以及 V20 CPU FW V4.0 的默认安全向导（机密组态保护 / 安全通信 / UMAC 访问控制）。
 - **写块先出计划 + 局部补丁 + 写后回读 + 事务回滚 + 脏保存阻断**：
   - `d_write_block` 不带 `confirm:true` 只做 Phase 0 只读预检并返回 plan；局部改块可传 `edits: [{ old_text, new_text }]`（B `.s7dcl`/`.xml` 与 A 可自动读块打补丁，B `.scl` 需配合已导出文件的 `source_path`），干跑与实写均返回 unified diff；实写加 `read_back:true` 可在写后重读并与提交文本比对归一化改写（非致命）。
-  - 遇到 `IsKnowHowProtected=true` 的 Know-How 保护块或受控库类型实例（Library Type Instance）时，网关在干跑与实写均默认 fail-closed 拦截，需显式传 `allow_protected_overwrite:true` 或 `allow_library_instance_overwrite:true` 才放行。
+  - 遇到 `IsKnowHowProtected=true` 的 Know-How 保护块、受控库类型实例（Library Type Instance）或 **F-Safety 功能安全块**（`F_LAD`/`F_FBD`/`F_DB`）时，网关在干跑与实写均默认 fail-closed 拦截，需显式传 `allow_protected_overwrite:true`、`allow_library_instance_overwrite:true` 或 `allow_safety_overwrite:true`（仅限 G5 安全工程师人工确认后）才放行。
   - B 侧 `.scl` 带 `confirm:true` 先校验顶层声明名（默认禁多块源，放行需 `allow_multi_block:true`）、禁 `Software units/` 与 `OB1/Main`，再导出删前 XML 备份（旧块 `IsConsistent=false` 默认 fail-closed，强覆盖需 `allow_unbacked_overwrite:true`），写入后一律走 **`CompileAndDiagnosePlc`**（绝不走 `InvokeService('ICompilable','Compile')`）。目标块报错时默认 `on_compile_error:'rollback'` 自动清残片并 `ImportBlock` 回滚（可设 `'keep'`）。
   - 若连回滚也失败，将写 `pending_recovery.json` 并在 `d_status`/`d_doctor` 暴露 `pendingRecovery`；此时 **`d_save`/`d_finish` 默认拒绝保存**以保住磁盘原 `.apXX` 旧块，直到重写写通该块自动清标，或人工恢复后传 `clear_pending_recovery:true`（强行覆写磁盘才传 `allow_dirty_save:true`）。
 - **编码不用你操心**：含中文的 `.scl` 自动加 BOM，`.s7dcl`/`.s7res`/`.xml` 一律加 BOM。
@@ -54,22 +55,19 @@ d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在�
 下面的 §1–§9 是 D 背后三套服务器的差异与裁决，D 已经把它们编码进路由和参数映射；
 只有当你用 `d_call` 绕过 D 的统一动词、或者要判断"这件事该落到哪台"时才需要读。
 
-## 1. 三台服务器
+## 1. 四台可选服务器（A / B / C / W）
 
-| | **A：tia-portal-mcp v1.4.1** | **B：TIA_MCP_Delivery v2.7.11** | **C：Czarnak tia-portal-mcp** |
-|---|---|---|---|
-| 位置 | `<交付包>/upstreams/a/`（tia-portal-mcp v1.4.1） | `<交付包>/upstreams/b/`（TIA_MCP_Delivery v2.7.11） | GitHub `Czarnak/tia-portal-mcp`（需自建） |
-| 实现 | Python / PyInstaller | .NET 4.8 | .NET 10 宿主 + .NET 4.8 worker（双进程） |
-| 传输 | HTTP，固定 8000 | stdio 或 HTTP 8765 | stdio（NuGet `TiaMcpServer`） |
-| 支持版本 | **V15 – V21.1** | **V20 / V21** | **仅 V21** |
-| 工具数 | 47，全量 | 全量 238，默认 lite 65 + `FindTools` | **21**（只读模式 9，含 `patch_block_logic` 与写后 `readBack`） |
-| 粒度 | 一工具一动作 | 一工具一动作 + 反射取用 | **批量：单工具最多 50 个操作** |
-| 写安全 | 显式确认参数 | `dryRun` | **`bind_project` 绑定 + `expectedContentHash` 乐观锁 + `dryRun`** |
-| 失败语义 | 单次调用失败 | 逐元素收集，关键步抛错 | **首错即停，绝不回滚** |
-| 已接入 | 统一经网关 D 接入（`install.js` 支持 10 类主流客户端） | 统一经网关 D 接入（同左） | 默认未启用（需 V21 + 安装 C 后改 `d.config.json`） |
-| 独有 | 紧凑 LAD + 中文网络注释 | HMI 设计、`ScaffoldProject` 一键建工程、OPC UA、报警 | 跨引用诊断、网络设备开通、多用户/项目服务器、VCI 独立工作区 |
+| | **A：tia-portal-mcp v1.4.1** | **B：TIA_MCP_Delivery v2.7.11** | **C：Czarnak v4.5.0+** | **W：asckye Workbench v4.1.2+（可选）** |
+|---|---|---|---|---|
+| 位置 | `<交付包>/upstreams/a/` | `<交付包>/upstreams/b/` | GitHub `Czarnak/tia-portal-mcp`（需自建） | GitHub `asckye/automation-engineering-workbench`（需自装） |
+| 实现 | Python / PyInstaller | .NET 4.8 | .NET 10 宿主 + .NET 4.8 worker | .NET 10 FoundationHost + .NET 4.8 worker |
+| 传输 | HTTP，固定 8000 | stdio 或 HTTP 8765 | stdio（NuGet `TiaMcpServer`） | stdio（`TiaMcp.FoundationHost.exe`） |
+| 支持版本 | **V15 – V21.1** | **V20 / V21** | **仅 V21** | **V14 SP1 – V21**（8 个精确版本） |
+| 工具数 | 47，全量 | 全量 238，默认 lite 65 + `FindTools` | **21**（只读模式 9，含全局库元数据 v4.3–v4.5） | **288–519**（默认 lite 93–104 + `FindTools`） |
+| 写安全 | 显式确认参数 | `dryRun` | `bind_project` + `expectedContentHash` + `dryRun` | 预览预检 + 桌面工作台审批 + 哈希链审计 |
+| 已接入 | 统一经网关 D 接入 | 统一经网关 D 接入 | 默认 `installed:false`（需 V21 + 安装 C 后改配置） | 默认 `installed:false`（需安装 W 后改 `d.config.json`） |
 
-**若当前机器未安装 TIA V21 且未部署 C（例如仅有 V16 / V20），实际只有 A、B 可用。** 仅当安装 TIA V21、完成 `dotnet tool install -g TiaMcpServer` 并在 `d.config.json` 启用 C 后才可路由到 C。
+**若当前机器未安装 C 或 W（默认），实际由随包内置的 A、B 兜底全部工程操作。** 离线分析（`d_analyze`）无需任何上游或 TIA Portal 实例即可运行。
 
 ## 2. 选型决策
 

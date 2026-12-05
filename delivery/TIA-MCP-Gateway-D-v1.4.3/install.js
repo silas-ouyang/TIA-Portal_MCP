@@ -1157,7 +1157,7 @@ function main() {
 
   const modeTag = opts.dryRun ? '（预演模式）' : opts.configsOnly ? '（仅生成配置模板）' : '';
   log('==========================================');
-  log('  TIA MCP 网关 D  v1.4.4  安装' + modeTag);
+  log('  TIA MCP 网关 D  v1.5.0  安装' + modeTag);
   log('  安装目录: ' + ROOT);
   log('==========================================\n');
 
@@ -1235,6 +1235,7 @@ function main() {
   log('\n[3/3] 自检');
   const checks = [
     ['网关主程序', GW],
+    ['离线分析套件 (analyzer.js)', path.join(ROOT, 'gateway', 'lib', 'analyzer.js')],
     ['Node 运行时', NODE],
     ['上游 A（47 工具 / V15–V21.1）', path.join(ROOT, 'upstreams', 'a', 'tia-portal-mcp.exe')],
     ['上游 B V20 运行时', path.join(ROOT, 'upstreams', 'b', 'runtime', 'v20', 'TiaMcpServer.exe')],
@@ -1245,6 +1246,8 @@ function main() {
     ['S7-1200/1500 官方编程与LGF库 skill (siemens-s7-1200-1500-programming)', path.join(ROOT, 'skills', 'siemens-s7-1200-1500-programming', 'SKILL.md')],
     ['黄金标准块与 Factory I/O 蓝本 skill (tia-golden-blocks)', path.join(ROOT, 'skills', 'tia-golden-blocks', 'SKILL.md')],
     ['先规格后搬砖流程 skill (tia-spec-first)', path.join(ROOT, 'skills', 'tia-spec-first', 'SKILL.md')],
+    ['代码安全审查 skill (plc-code-analysis)', path.join(ROOT, 'skills', 'plc-code-analysis', 'SKILL.md')],
+    ['选型/Spec/安全门控 skill (tia-cpu-and-spec)', path.join(ROOT, 'skills', 'tia-cpu-and-spec', 'SKILL.md')],
   ];
   let bad = 0;
   for (const [n, p] of checks) {

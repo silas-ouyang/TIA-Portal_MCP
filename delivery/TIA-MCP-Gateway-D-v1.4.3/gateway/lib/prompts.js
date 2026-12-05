@@ -75,6 +75,45 @@ const PROMPTS = [
       },
     ],
   },
+  {
+    name: 'tia_code_review',
+    title: '离线 PLC 代码安全与质量审查',
+    description: '基于证据的静态代码审查：若为 SimaticML XML 先用 decode_xml 折叠还原逻辑，再运行 d_analyze(audit) + impact 评估。',
+    arguments: [
+      {
+        name: 'path_or_block',
+        description: '导出目录/文件路径，或待从 TIA 导出的块名',
+        required: true,
+      },
+      {
+        name: 'plc',
+        description: '可选：若需从在线/打开工程导出块，指定 PLC 软件路径（默认 PLC）',
+        required: false,
+      },
+    ],
+  },
+  {
+    name: 'tia_handoff_deploy',
+    title: '下载与投运前人工审批交接包（G5 门控）',
+    description: '生成包含编译 0E/0W 证据、变更影响、F-Safety 核查、停机/回滚方案的审批交接单，获人工确认后才调用 d_download。',
+    arguments: [
+      {
+        name: 'target_ip',
+        description: '目标 PLC IP 地址或接口名（如 192.168.250.10）',
+        required: true,
+      },
+      {
+        name: 'pc_interface_name',
+        description: '宿主机 PG/PC 网卡描述（如 Siemens PLCSIM Virtual Ethernet Adapter）',
+        required: false,
+      },
+      {
+        name: 'plc',
+        description: '可选：PLC 软件路径（默认 PLC）',
+        required: false,
+      },
+    ],
+  },
 ];
 
 function listPrompts() {
@@ -141,6 +180,28 @@ function getPrompt(name, rawArgs = {}) {
       `1. 调用 \`d_diag({ mode: "all", plc: "${plc}", ${args.plc_ip ? ipPart : ''} })\` 一次性获取 TIA 在线状态、PLC Web API 诊断缓冲区（若有 IP）与本地 \`d.log\` 审计尾部。`.replace(',  }', ' }'),
       `2. 若使用 PLC Web API：${ipPart}；如需读优化 DB 符号变量，通过 \`read_vars\` / \`browse_var\` 查询。`,
       '3. 若报错返回 `needs_user_action=true`（如证书未信任或需机密组态密码），立刻停下并把 `user_action.steps` 转告用户。',
+    ].join('\n');
+  } else if (name === 'tia_code_review') {
+    const target = String(args.path_or_block).trim();
+    const plc = args.plc ? String(args.plc).trim() : 'PLC';
+    text = [
+      `请对 "${target}" 执行基于证据的离线 PLC 代码安全与质量审查（严禁修改工程）：`,
+      `1. 若 "${target}" 为本地文件或目录，直接调用 \`d_analyze({ action: "audit", file_path: "${target}" })\`；若为目录可同时调 \`d_analyze({ action: "impact", dir: "${target}" })\`。`,
+      `2. 若 "${target}" 是 TIA 工程中的块名，先只读连接并调用 \`d_read_block({ block: "${target}", plc: "${plc}", format: "xml" })\`（或 s7dcl），再对导出文本调 \`d_analyze(action: "audit")\`。`,
+      '3. 若是 SimaticML LAD/FBD XML，额外调用 `d_analyze({ action: "decode_xml", ... })` 折叠为带 `UId` 溯源的伪 SCL 并检查 `unfoldedParts` 告警。',
+      '4. 若涉及标准访问全局 DB 绝对地址映射，可调用 `d_analyze({ action: "db_layout", ... })` 生成精确偏移表。',
+      '5. 输出按严重性分级的审查报告（`error` / `warning` / `info`，含文件、块名、行号与修复建议）。',
+    ].join('\n');
+  } else if (name === 'tia_handoff_deploy') {
+    const targetIp = String(args.target_ip).trim();
+    const pcIf = args.pc_interface_name ? String(args.pc_interface_name).trim() : '<需向用户确认 PG/PC 网卡描述>';
+    const plc = args.plc ? String(args.plc).trim() : 'PLC';
+    text = [
+      `请为目标 PLC（plc="${plc}", target_interface="${targetIp}"）准备人工审批部署交接包（G5 门控，严禁未经确认直接下载）：`,
+      `1. 调用 \`d_compile({ plc: "${plc}" })\` 验证当前编译结果为 0 Errors / 0 Warnings，并检查不存在未解决的 \`pending_recovery.json\`。`,
+      '2. 若涉及 F-Safety 安全块或 F-CPU，显式标出 G5 人工安全门控警告。',
+      '3. 向用户展示完整审批摘要：目标 PLC/IP、PG/PC 网卡（`' + pcIf + '`）、是否允许停机（`allow_cpu_stop`）、下载后是否启动（`start_cpu_after_download`）、变更块清单与回滚方案。',
+      '4. 在用户明确回复批准后，再调用 `d_download({ ..., confirm: true })` 执行下载，并记录 `d_diag` 审计结果。',
     ].join('\n');
   }
 

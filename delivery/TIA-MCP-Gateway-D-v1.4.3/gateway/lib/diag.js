@@ -8,8 +8,9 @@
 
 const fs = require('fs');
 const https = require('https');
-const { ok, textOf, isToolFailure, parseLoose } = require('./utils');
+const { config, ok, fail, textOf, isToolFailure, parseLoose } = require('./utils');
 const { computeAuditEntryHash } = require('./lock');
+const { normalizeAllowedOnlineTargets, checkOnlineTargetAllowed } = require('./safety');
 
 const SAFE_HOST_RE = /^[A-Za-z0-9._:\[\]-]{1,128}$/;
 
@@ -449,6 +450,17 @@ function createDiagHandler(ctx) {
     if (mode === 'plc_web' && !args.plc_ip) {
       report.plcWeb = { skipped: true, reason: 'plc_web 模式需要显式传入 plc_ip' };
     } else if (wantWeb) {
+      const allowedList =
+        typeof ctx.getAllowedOnlineTargets === 'function'
+          ? ctx.getAllowedOnlineTargets()
+          : normalizeAllowedOnlineTargets(config, process.env);
+      const targetCheck = checkOnlineTargetAllowed(args.plc_ip, allowedList);
+      if (!targetCheck.allowed) {
+        if (typeof audit === 'function') {
+          audit({ event: 'diag', mode, ok: false, blocked: 'online_target_blocked', plc_ip: String(args.plc_ip || '') });
+        }
+        return fail(targetCheck.reason, targetCheck);
+      }
       try {
         report.plcWeb = await queryPlcWebDiagnostics({
           plcIp: args.plc_ip,

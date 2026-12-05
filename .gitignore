@@ -2,6 +2,7 @@
 *.tmp
 *.log
 d.log
+active.lock
 active.lock.*
 pending_recovery.json
 backups/

@@ -748,6 +748,7 @@ function checkProtectedBlockGuard(preflight, opts = {}) {
   const allowProtected = opts.allow_protected_overwrite === true || opts.allowProtectedOverwrite === true;
   const allowLibrary =
     opts.allow_library_instance_overwrite === true || opts.allowLibraryInstanceOverwrite === true;
+  const allowSafety = opts.allow_safety_overwrite === true || opts.allowSafetyOverwrite === true;
 
   if (preflight.isKnowHowProtected === true) {
     if (!allowProtected) {
@@ -778,6 +779,34 @@ function checkProtectedBlockGuard(preflight, opts = {}) {
     }
     warnings.push(
       `目标块 "${preflight.originPath || preflight.blockName || ''}" 为库类型实例，已按显式 allow_library_instance_overwrite=true 放行。`
+    );
+  }
+
+  const progLang = String(preflight.programmingLanguage ?? preflight.ProgrammingLanguage ?? '').trim();
+  const contentText = typeof opts.content === 'string' ? opts.content : '';
+  const isSafetyBlock =
+    preflight.isSafety === true ||
+    preflight.IsSafety === true ||
+    preflight.isFailsafe === true ||
+    preflight.Safety === true ||
+    /^F_(?:LAD|FBD|DB|STL|CALL)$/i.test(progLang) ||
+    /<ProgrammingLanguage>\s*F_(?:LAD|FBD|DB|STL)\s*<\/ProgrammingLanguage>/i.test(contentText) ||
+    /\bS7_Language\s*:=\s*'?(?:F_LAD|F_FBD|F_DB)'?/i.test(contentText);
+
+  if (isSafetyBlock) {
+    if (!allowSafety) {
+      return {
+        allowed: false,
+        code: 'safety_block_blocked',
+        reason:
+          `目标块 "${preflight.originPath || preflight.blockName || ''}" 属于 F-Safety 功能安全块` +
+          (progLang ? `（${progLang}）` : '') +
+          '。按 G5 功能安全门控规范禁止 AI 自主覆写安全逻辑；必须经持证安全工程师人工确认后显式传入 allow_safety_overwrite: true 才可放行。',
+        warnings,
+      };
+    }
+    warnings.push(
+      `目标块 "${preflight.originPath || preflight.blockName || ''}" 属于 F-Safety 功能安全块，已按人工确认 allow_safety_overwrite=true 放行。`
     );
   }
 
@@ -1333,6 +1362,7 @@ function createBlockHandlers(ctx) {
     base.targetGroup = requestedGroup || m.originGroup || '';
     base.relocate = base.targetGroup !== (m.originGroup || '');
     base.blockType = m.typeName;
+    base.programmingLanguage = m.programmingLanguage || null;
     base.isConsistent = m.isConsistent;
     base.isKnowHowProtected = m.isKnowHowProtected;
     base.isLibraryInstance = !!m.isLibraryInstance;
@@ -1357,6 +1387,11 @@ function createBlockHandlers(ctx) {
           if (typeof libFlag === 'boolean' && libFlag) base.isLibraryInstance = true;
           const tn = infoObj.typeName ?? infoObj.TypeName;
           if (tn) base.blockType = tn;
+          const pl = infoObj.programmingLanguage ?? infoObj.ProgrammingLanguage;
+          if (pl) base.programmingLanguage = pl;
+          if (infoObj.isSafety === true || infoObj.IsSafety === true || infoObj.isFailsafe === true) {
+            base.isSafety = true;
+          }
           const attrs = extractBlockAttributes(infoObj.attributes ?? infoObj.Attributes);
           if (attrs.isLibraryInstance) base.isLibraryInstance = true;
           if (attrs.libraryTypeInfo) {
@@ -2542,6 +2577,9 @@ function createBlockHandlers(ctx) {
             allowProtectedOverwrite: args.allowProtectedOverwrite,
             allow_library_instance_overwrite: args.allow_library_instance_overwrite,
             allowLibraryInstanceOverwrite: args.allowLibraryInstanceOverwrite,
+            allow_safety_overwrite: args.allow_safety_overwrite,
+            allowSafetyOverwrite: args.allowSafetyOverwrite,
+            content,
           })
         : { allowed: true, warnings: [] };
       if (!protGuard.allowed) {
@@ -2723,6 +2761,8 @@ function createBlockHandlers(ctx) {
               exists: true,
               blockName: block,
               originPath: infoPath,
+              programmingLanguage: infoObj.programmingLanguage ?? infoObj.ProgrammingLanguage ?? null,
+              isSafety: Boolean(infoObj.isSafety ?? infoObj.IsSafety ?? infoObj.isFailsafe),
               isKnowHowProtected: infoObj.isKnowHowProtected ?? infoObj.IsKnowHowProtected ?? null,
               isLibraryInstance: Boolean(
                 infoObj.isLibraryInstance ?? infoObj.IsLibraryInstance ?? attrs.isLibraryInstance
@@ -2733,6 +2773,9 @@ function createBlockHandlers(ctx) {
               allowProtectedOverwrite: args.allowProtectedOverwrite,
               allow_library_instance_overwrite: args.allow_library_instance_overwrite,
               allowLibraryInstanceOverwrite: args.allowLibraryInstanceOverwrite,
+              allow_safety_overwrite: args.allow_safety_overwrite,
+              allowSafetyOverwrite: args.allowSafetyOverwrite,
+              content,
             });
             if (!protGuard.allowed) {
               return failJson(protGuard.reason, {

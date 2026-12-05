@@ -831,16 +831,21 @@ class StdioUpstream extends Upstream {
         throw new Error(`${this.name} 可执行文件不存在：${sCmd}`);
       }
       const sCwd = resolvePath(launch.cwd) || path.dirname(sCmd);
-      const readOnlyB = this.name === 'b' && (this.cfg.readOnly === true || isReadOnlyMode(config));
+      const readOnlyB = (this.name === 'b' || this.name === 'w') && (this.cfg.readOnly === true || isReadOnlyMode(config));
+      const readOnlyC = this.name === 'c' && (this.cfg.readOnly === true || isReadOnlyMode(config));
       const launchArgs = [...(launch.args || [])];
       if (readOnlyB && !launchArgs.includes('--read-only')) {
         launchArgs.push('--read-only');
+      }
+      if (readOnlyC && !launchArgs.includes('--access-mode')) {
+        launchArgs.push('--access-mode', 'read-only');
       }
       const launchEnv = { ...process.env, ...(launch.env || {}) };
       if (readOnlyB) {
         launchEnv.TIA_MCP_READ_ONLY = '1';
       }
-      log(`启动 ${this.name}${readOnlyB ? ' [只读模式]' : ''}: ${sCmd} ${launchArgs.join(' ')}`);
+      const isReadOnlyLog = readOnlyB || readOnlyC;
+      log(`启动 ${this.name}${isReadOnlyLog ? ' [只读模式]' : ''}: ${sCmd} ${launchArgs.join(' ')}`);
       let proc;
       try {
         proc = spawn(sCmd, launchArgs, {
@@ -966,7 +971,21 @@ function buildUpstream(name, cfg) {
   return new StdioUpstream(name, cfg);
 }
 
-const ALIAS = { a: 'a', b: 'b', c: 'c', 'v1.4.1': 'a', 'v2.7.8': 'b', 'v2.7.11': 'b', czarnak: 'c' };
+const ALIAS = {
+  a: 'a',
+  b: 'b',
+  c: 'c',
+  w: 'w',
+  'v1.4.1': 'a',
+  'v2.7.8': 'b',
+  'v2.7.11': 'b',
+  czarnak: 'c',
+  'v4.5.0': 'c',
+  workbench: 'w',
+  asckye: 'w',
+  v4: 'w',
+  'v4.1.2': 'w',
+};
 
 function resolveName(input, upstreams) {
   if (!input) return null;

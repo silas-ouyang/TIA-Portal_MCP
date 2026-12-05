@@ -29,11 +29,18 @@
       }
     },
     "c": {
-      "label": "C · Czarnak tia-portal-mcp (19 工具 / 仅 V21)",
+      "label": "C · Czarnak tia-portal-mcp v4.5.0+ (21 工具 / 只读 9 / 仅 V21)",
       "kind": "stdio",
       "installed": false,
       "command": "TiaMcpServer",
       "args": []
+    },
+    "w": {
+      "label": "W · asckye Automation Engineering Workbench v4.1.2+ (V14 SP1-V21 / 288-519 工具 / 需自装)",
+      "kind": "stdio",
+      "installed": false,
+      "command": "TiaMcp.FoundationHost.exe",
+      "args": ["--release-key", "20"]
     }
   }
 }

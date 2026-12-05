@@ -800,17 +800,17 @@ process.stdin.on('data', async (d) => {
 
     const tools = await c.rpc('tools/list', {});
     const names = (tools.result.tools || []).map((t) => t.name);
-    record('tools/list 数量 = 16', names.length === 16, names.join(','));
+    record('tools/list 数量 = 17', names.length === 17, names.join(','));
     record(
       '关键工具齐全',
-      ['d_status', 'd_call', 'd_connect', 'd_write_block', 'd_read_block', 'd_doctor', 'd_finish', 'd_diag'].every((n) => names.includes(n)),
+      ['d_status', 'd_call', 'd_connect', 'd_write_block', 'd_read_block', 'd_doctor', 'd_finish', 'd_diag', 'd_analyze'].every((n) => names.includes(n)),
       ''
     );
 
     const st = parse(await c.call('d_status'));
     record(
       'd_status 含 lock / pendingRecovery 字段',
-      !!st && Array.isArray(st.upstreams) && st.upstreams.length === 3 && 'lock' in st && 'pendingRecovery' in st,
+      !!st && Array.isArray(st.upstreams) && st.upstreams.length === 4 && 'lock' in st && 'pendingRecovery' in st,
       'active=' + (st && st.active)
     );
 
