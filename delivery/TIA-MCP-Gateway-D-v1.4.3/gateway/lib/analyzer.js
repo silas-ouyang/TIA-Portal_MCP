@@ -14,6 +14,7 @@
 const fs = require('fs');
 const path = require('path');
 const { ok, fail } = require('./utils');
+const { validateS7dclSource, renderLadAsciiPreview } = require('./lad_builder');
 
 const MAX_ANALYZE_FILE_BYTES = 512 * 1024;
 const MAX_ANALYZE_FILES = 200;
@@ -456,6 +457,42 @@ function auditSingleFile(item, enabledRules) {
         symbol: im[1],
         message: `${blockKind} 内硬编码绝对地址 ${im[1]}，破坏块可复用性，请通过接口参数传入。`,
       });
+    }
+  }
+
+  // 5b) .s7dcl LAD-specific checks (edge memory in VAR_TEMP, mixed Coil + S/R, V20 header)
+  if (fmt === 's7dcl') {
+    const s7 = validateS7dclSource(raw, { dialect: 'v20' });
+    for (const errMsg of s7.errors || []) {
+      findings.push({
+        rule: 'lad-s7dcl-guard',
+        severity: 'error',
+        file: item.path,
+        block: blockName,
+        line: 1,
+        symbol: blockName,
+        message: errMsg,
+      });
+    }
+    for (const warnMsg of s7.warnings || []) {
+      const rule = /VAR_TEMP/.test(warnMsg)
+        ? 'lad-edge-on-temp'
+        : /Coil/.test(warnMsg)
+          ? 'lad-mixed-coil'
+          : /S7_PreferredLanguage/.test(warnMsg)
+            ? 'lad-v20-header'
+            : 'lad-s7dcl-warning';
+      if (want(rule)) {
+        findings.push({
+          rule,
+          severity: rule === 'lad-edge-on-temp' ? 'error' : 'warning',
+          file: item.path,
+          block: blockName,
+          line: 1,
+          symbol: blockName,
+          message: warnMsg,
+        });
+      }
     }
   }
 
@@ -1866,6 +1903,18 @@ function validateProjectSpec(args = {}) {
   };
 }
 
+function previewLadCode(args = {}) {
+  let input = args.spec !== undefined ? args.spec : args.content;
+  if (!input && args.file_path) {
+    input = fs.readFileSync(args.file_path, 'utf8').replace(/^\uFEFF/, '');
+  }
+  if (!input) {
+    return { ok: false, error: 'preview_lad 需要提供 content（.s7dcl 或 lad-spec JSON）、file_path 或 spec。' };
+  }
+  const preview = renderLadAsciiPreview(input);
+  return { ok: true, action: 'preview_lad', ...preview };
+}
+
 /* ------------------------------------------------------------------ */
 /* MCP 工具处理器：d_analyze                                           */
 /* ------------------------------------------------------------------ */
@@ -1880,9 +1929,10 @@ async function handleAnalyze(args = {}) {
     else if (action === 'decode_xml') res = decodeSimaticMl(args);
     else if (action === 'cpu_select') res = selectSiemensCpu(args);
     else if (action === 'validate_spec') res = validateProjectSpec(args);
+    else if (action === 'preview_lad') res = previewLadCode(args);
     else {
       return fail(
-        `d_analyze 不支持的 action "${args.action}"。可选：audit | db_layout | impact | decode_xml | cpu_select | validate_spec`
+        `d_analyze 不支持的 action "${args.action}"。可选：audit | db_layout | impact | decode_xml | cpu_select | validate_spec | preview_lad`
       );
     }
     if (res && res.ok === false) {
@@ -1901,5 +1951,6 @@ module.exports = {
   decodeSimaticMl,
   selectSiemensCpu,
   validateProjectSpec,
+  previewLadCode,
   handleAnalyze,
 };

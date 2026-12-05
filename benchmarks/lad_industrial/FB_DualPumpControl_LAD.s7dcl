@@ -1,0 +1,283 @@
+﻿{ S7_Optimized := "TRUE"; S7_Language := "LAD" }
+FUNCTION_BLOCK "FB_DualPumpControl_LAD"
+    VAR_INPUT
+        autoMode : Bool;
+        startCmd : Bool;
+        stopCmd : Bool;
+        eStopNC : Bool;
+        faultReset : Bool;
+        waterLevelOk : Bool;
+        pump1OverloadNC : Bool;
+        pump2OverloadNC : Bool;
+        rawPressure : Int;
+        lowPressBar : Real;
+        highPressBar : Real;
+        switchDeadband : Time;
+        dryRunDelay : Time;
+        manPump1 : Bool;
+        manPump2 : Bool;
+    END_VAR
+    VAR_OUTPUT
+        pump1Run : Bool;
+        pump2Run : Bool;
+        pressureBar : Real;
+        activeDutyPump : Int;
+        systemRunning : Bool;
+        faultActive : Bool;
+        faultCode : Int;
+        sensorFault : Bool;
+        dryRunFault : Bool;
+    END_VAR
+    VAR
+        statAutoRun : Bool := FALSE;
+        statDutyPump : Int := 1;
+        statDemandActive : Bool := FALSE;
+        statSwitching : Bool := FALSE;
+        statFault : Bool := FALSE;
+        statFaultCode : Int := 0;
+        statSensorFault : Bool := FALSE;
+        statDryRunFault : Bool := FALSE;
+        tonDryRun : TON_TIME;
+        tonDeadband : TON_TIME;
+    END_VAR
+    VAR_TEMP
+        tempNorm : Real;
+        tempPress : Real;
+        tempOldDuty : Int;
+    END_VAR
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Normalize{ SrcType := Int; DestType := Real; DisableENO := TRUE }(MIN := 0, VALUE := #rawPressure, MAX := 27648, OUT => #tempNorm)
+            Scale_X{ SrcType := Real; DestType := Real; DisableENO := TRUE }(MIN := 0.0, VALUE := #tempNorm, MAX := 10.0, OUT => #tempPress)
+        END_RUNG
+        RUNG wire#powerrail
+            Lt{ SrcType := Int }(IN1 := #rawPressure, IN2 := 0)
+            wire#wBadAi
+            S_Coil( #statSensorFault )
+        END_RUNG
+        RUNG wire#powerrail
+            Gt{ SrcType := Int }(IN1 := #rawPressure, IN2 := 30000)
+        END_RUNG wire#wBadAi
+        RUNG wire#powerrail
+            I_Contact( #statSensorFault )
+            Move{ Card := 1; DisableENO := TRUE }(IN := #tempPress, OUT1 => #pressureBar)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statSensorFault )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0.0, OUT1 => #pressureBar)
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            I_Contact( #waterLevelOk )
+            Contact( #eStopNC )
+            #tonDryRun.TON{ time_type := Time }(PT := #dryRunDelay, ET => )
+            S_Coil( #statDryRunFault )
+        END_RUNG
+        RUNG wire#powerrail
+            I_Contact( #eStopNC )
+            wire#wF1
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#wF1
+            Move{ Card := 1; DisableENO := TRUE }(IN := 1, OUT1 => #statFaultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statSensorFault )
+            wire#wF2
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#wF2
+            Move{ Card := 1; DisableENO := TRUE }(IN := 2, OUT1 => #statFaultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statDryRunFault )
+            wire#wF3
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#wF3
+            Move{ Card := 1; DisableENO := TRUE }(IN := 3, OUT1 => #statFaultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            I_Contact( #pump1OverloadNC )
+            I_Contact( #pump2OverloadNC )
+            wire#wF4
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#wF4
+            Move{ Card := 1; DisableENO := TRUE }(IN := 4, OUT1 => #statFaultCode)
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #faultReset )
+            Contact( #eStopNC )
+            Contact( #waterLevelOk )
+            Ge{ SrcType := Int }(IN1 := #rawPressure, IN2 := 0)
+            Le{ SrcType := Int }(IN1 := #rawPressure, IN2 := 30000)
+            wire#wRstSafe
+            Contact( #pump1OverloadNC )
+            wire#wPumpOk
+            R_Coil( #statFault )
+        END_RUNG
+        RUNG wire#wRstSafe
+            Contact( #pump2OverloadNC )
+        END_RUNG wire#wPumpOk
+        RUNG wire#wPumpOk
+            R_Coil( #statSensorFault )
+        END_RUNG
+        RUNG wire#wPumpOk
+            R_Coil( #statDryRunFault )
+        END_RUNG
+        RUNG wire#wPumpOk
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0, OUT1 => #statFaultCode)
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #startCmd )
+            wire#wRun
+            Contact( #autoMode )
+            I_Contact( #stopCmd )
+            I_Contact( #statFault )
+            Coil( #statAutoRun )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statAutoRun )
+        END_RUNG wire#wRun
+        RUNG wire#powerrail
+            I_Contact( #statAutoRun )
+            wire#wOff
+            R_Coil( #statDemandActive )
+        END_RUNG
+        RUNG wire#wOff
+            R_Coil( #statSwitching )
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #statAutoRun )
+            I_Contact( #statFault )
+            Lt{ SrcType := Real }(IN1 := #tempPress, IN2 := #lowPressBar)
+            S_Coil( #statDemandActive )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statAutoRun )
+            I_Contact( #statFault )
+            Contact( #statDemandActive )
+            Gt{ SrcType := Real }(IN1 := #tempPress, IN2 := #highPressBar)
+            wire#wAlt
+            R_Coil( #statDemandActive )
+        END_RUNG
+        RUNG wire#wAlt
+            Move{ Card := 1; DisableENO := TRUE }(IN := #statDutyPump, OUT1 => #tempOldDuty)
+        END_RUNG
+        RUNG wire#wAlt
+            Eq{ SrcType := Int }(IN1 := #tempOldDuty, IN2 := 1)
+            Contact( #pump2OverloadNC )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 2, OUT1 => #statDutyPump)
+        END_RUNG
+        RUNG wire#wAlt
+            Eq{ SrcType := Int }(IN1 := #tempOldDuty, IN2 := 2)
+            Contact( #pump1OverloadNC )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 1, OUT1 => #statDutyPump)
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #statAutoRun )
+            I_Contact( #statFault )
+            Eq{ SrcType := Int }(IN1 := #statDutyPump, IN2 := 1)
+            I_Contact( #pump1OverloadNC )
+            Contact( #pump2OverloadNC )
+            wire#wFail1
+            Move{ Card := 1; DisableENO := TRUE }(IN := 2, OUT1 => #statDutyPump)
+        END_RUNG
+        RUNG wire#wFail1
+            S_Coil( #statSwitching )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statAutoRun )
+            I_Contact( #statFault )
+            Eq{ SrcType := Int }(IN1 := #statDutyPump, IN2 := 2)
+            I_Contact( #pump2OverloadNC )
+            Contact( #pump1OverloadNC )
+            wire#wFail2
+            Move{ Card := 1; DisableENO := TRUE }(IN := 1, OUT1 => #statDutyPump)
+        END_RUNG
+        RUNG wire#wFail2
+            S_Coil( #statSwitching )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statSwitching )
+            #tonDeadband.TON{ time_type := Time }(PT := #switchDeadband, ET => )
+            R_Coil( #statSwitching )
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #eStopNC )
+            I_Contact( #statFault )
+            wire#wSafe
+            Contact( #pump1OverloadNC )
+            wire#wP1Safe
+            Contact( #statAutoRun )
+            Contact( #statDemandActive )
+            I_Contact( #statSwitching )
+            Eq{ SrcType := Int }(IN1 := #statDutyPump, IN2 := 1)
+            wire#wP1
+            Coil( #pump1Run )
+        END_RUNG
+        RUNG wire#wP1Safe
+            I_Contact( #autoMode )
+            Contact( #manPump1 )
+        END_RUNG wire#wP1
+        RUNG wire#wSafe
+            Contact( #pump2OverloadNC )
+            wire#wP2Safe
+            Contact( #statAutoRun )
+            Contact( #statDemandActive )
+            I_Contact( #statSwitching )
+            Eq{ SrcType := Int }(IN1 := #statDutyPump, IN2 := 2)
+            wire#wP2
+            Coil( #pump2Run )
+        END_RUNG
+        RUNG wire#wP2Safe
+            I_Contact( #autoMode )
+            Contact( #manPump2 )
+        END_RUNG wire#wP2
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #statAutoRun )
+            I_Contact( #statFault )
+            Coil( #systemRunning )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statFault )
+            Coil( #faultActive )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statSensorFault )
+            Coil( #sensorFault )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statDryRunFault )
+            Coil( #dryRunFault )
+        END_RUNG
+        RUNG wire#powerrail
+            Move{ Card := 1; DisableENO := TRUE }(IN := #statFaultCode, OUT1 => #faultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            Move{ Card := 1; DisableENO := TRUE }(IN := #statDutyPump, OUT1 => #activeDutyPump)
+        END_RUNG
+    END_NETWORK
+END_FUNCTION_BLOCK

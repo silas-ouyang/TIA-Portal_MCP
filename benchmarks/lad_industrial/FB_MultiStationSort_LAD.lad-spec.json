@@ -1,0 +1,1209 @@
+{
+  "name": "FB_MultiStationSort_LAD",
+  "kind": "FB",
+  "interface": {
+    "input": {
+      "autoMode": "Bool",
+      "startCmd": "Bool",
+      "stopCmd": "Bool",
+      "pauseCmd": "Bool",
+      "eStopNC": "Bool",
+      "faultReset": "Bool",
+      "airPressureOk": "Bool",
+      "conveyorOverloadNC": "Bool",
+      "entrySensor": "Bool",
+      "heightHighSensor": "Bool",
+      "stationASensor": "Bool",
+      "stationBSensor": "Bool",
+      "pushAExtLim": "Bool",
+      "pushARetLim": "Bool",
+      "pushBExtLim": "Bool",
+      "pushBRetLim": "Bool",
+      "pushTimeout": "Time",
+      "batchTarget": "Int",
+      "clearCount": "Bool",
+      "manConveyor": "Bool",
+      "manPushA": "Bool",
+      "manPushB": "Bool"
+    },
+    "output": {
+      "conveyorRun": "Bool",
+      "pushACmd": "Bool",
+      "pushBCmd": "Bool",
+      "running": "Bool",
+      "paused": "Bool",
+      "faultActive": "Bool",
+      "faultCode": "Int",
+      "stepNo": "Int",
+      "countA": "Int",
+      "countB": "Int",
+      "batchFull": "Bool"
+    },
+    "static": {
+      "statStep": {
+        "type": "Int",
+        "default": "0"
+      },
+      "statFault": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statFaultCode": {
+        "type": "Int",
+        "default": "0"
+      },
+      "statStopReq": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statStartEdge": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statEdgeA": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statEdgeB": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statCountA": {
+        "type": "Int",
+        "default": "0"
+      },
+      "statCountB": {
+        "type": "Int",
+        "default": "0"
+      },
+      "tonPushTimeout": "TON_TIME"
+    },
+    "temp": {
+      "tempTotal": "Int",
+      "tempDoneCycle": "Bool"
+    }
+  },
+  "networks": [
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "nc_contact": "#eStopNC"
+            },
+            {
+              "wire": "w1"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "w1",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "1",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#airPressureOk"
+            },
+            {
+              "wire": "w2"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "w2",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "2",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#conveyorOverloadNC"
+            },
+            {
+              "wire": "w3"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "w3",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "3",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#pushAExtLim"
+            },
+            {
+              "contact": "#pushARetLim"
+            },
+            {
+              "wire": "w4"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": "w4",
+          "steps": [
+            {
+              "contact": "#pushBExtLim"
+            },
+            {
+              "contact": "#pushBRetLim"
+            }
+          ]
+        },
+        {
+          "start": "w4",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "4",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#tonPushTimeout.Q"
+            },
+            {
+              "wire": "w5"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "w5",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "5",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#faultReset"
+            },
+            {
+              "contact": "#eStopNC"
+            },
+            {
+              "contact": "#airPressureOk"
+            },
+            {
+              "contact": "#conveyorOverloadNC"
+            },
+            {
+              "nc_contact": "#startCmd"
+            },
+            {
+              "wire": "wOk"
+            },
+            {
+              "reset_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "wOk",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "0",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "nc_contact": "#autoMode"
+            },
+            {
+              "wire": "w1"
+            },
+            {
+              "move": {
+                "in": "0",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": "w1",
+          "steps": [
+            {
+              "contact": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "w1",
+          "end": null,
+          "steps": [
+            {
+              "reset_coil": "#statStopReq"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "compare": {
+                "operator": ">",
+                "left": "#statStep",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#stopCmd"
+            },
+            {
+              "set_coil": "#statStopReq"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "wire": "wClrDone"
+            },
+            {
+              "reset_coil": "#tempDoneCycle"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": "wClrDone",
+          "steps": [
+            {
+              "nc_contact": "#autoMode"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "22",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#pushARetLim"
+            },
+            {
+              "p_box": "#statEdgeA"
+            },
+            {
+              "wire": "wA"
+            },
+            {
+              "add": {
+                "data_type": "Int",
+                "in1": "#statCountA",
+                "in2": "1",
+                "out": "#statCountA"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wA",
+          "end": null,
+          "steps": [
+            {
+              "set_coil": "#tempDoneCycle"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "32",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#pushBRetLim"
+            },
+            {
+              "p_box": "#statEdgeB"
+            },
+            {
+              "wire": "wB"
+            },
+            {
+              "add": {
+                "data_type": "Int",
+                "in1": "#statCountB",
+                "in2": "1",
+                "out": "#statCountB"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wB",
+          "end": null,
+          "steps": [
+            {
+              "set_coil": "#tempDoneCycle"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "add": {
+                "data_type": "Int",
+                "in1": "#statCountA",
+                "in2": "#statCountB",
+                "out": "#tempTotal"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#tempDoneCycle"
+            },
+            {
+              "wire": "wEnd"
+            },
+            {
+              "contact": "#statStopReq"
+            },
+            {
+              "wire": "wStop"
+            },
+            {
+              "move": {
+                "in": "0",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wEnd",
+          "end": "wStop",
+          "steps": [
+            {
+              "compare": {
+                "operator": ">",
+                "left": "#batchTarget",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "compare": {
+                "operator": ">=",
+                "left": "#tempTotal",
+                "right": "#batchTarget",
+                "data_type": "Int"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wStop",
+          "end": null,
+          "steps": [
+            {
+              "reset_coil": "#statStopReq"
+            }
+          ]
+        },
+        {
+          "start": "wEnd",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#statStopReq"
+            },
+            {
+              "compare": {
+                "operator": "<",
+                "left": "#tempTotal",
+                "right": "#batchTarget",
+                "data_type": "Int"
+              }
+            },
+            {
+              "move": {
+                "in": "10",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wEnd",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#statStopReq"
+            },
+            {
+              "compare": {
+                "operator": "<=",
+                "left": "#batchTarget",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "move": {
+                "in": "10",
+                "out": "#statStep"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "wire": "wRun"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "21",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#pushAExtLim"
+            },
+            {
+              "move": {
+                "in": "22",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wRun",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "20",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#stationASensor"
+            },
+            {
+              "move": {
+                "in": "21",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wRun",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "31",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#pushBExtLim"
+            },
+            {
+              "move": {
+                "in": "32",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wRun",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "30",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#stationBSensor"
+            },
+            {
+              "move": {
+                "in": "31",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wRun",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "10",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#entrySensor"
+            },
+            {
+              "wire": "wEnt"
+            },
+            {
+              "contact": "#heightHighSensor"
+            },
+            {
+              "move": {
+                "in": "20",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wEnt",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#heightHighSensor"
+            },
+            {
+              "move": {
+                "in": "30",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wRun",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "nc_contact": "#stopCmd"
+            },
+            {
+              "contact": "#startCmd"
+            },
+            {
+              "p_box": "#statStartEdge"
+            },
+            {
+              "wire": "wS0"
+            },
+            {
+              "move": {
+                "in": "10",
+                "out": "#statStep"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wS0",
+          "end": null,
+          "steps": [
+            {
+              "reset_coil": "#statStopReq"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "wire": "wEnT"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "21",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wCyl"
+            },
+            {
+              "ton": {
+                "instance": "#tonPushTimeout",
+                "pt": "#pushTimeout"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wEnT",
+          "end": "wCyl",
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "22",
+                "data_type": "Int"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wEnT",
+          "end": "wCyl",
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "31",
+                "data_type": "Int"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wEnT",
+          "end": "wCyl",
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "32",
+                "data_type": "Int"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#clearCount"
+            },
+            {
+              "wire": "wClr"
+            },
+            {
+              "move": {
+                "in": "0",
+                "out": "#statCountA"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wClr",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "0",
+                "out": "#statCountB"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "add": {
+                "data_type": "Int",
+                "in1": "#statCountA",
+                "in2": "#statCountB",
+                "out": "#tempTotal"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": ">",
+                "left": "#batchTarget",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "compare": {
+                "operator": ">=",
+                "left": "#tempTotal",
+                "right": "#batchTarget",
+                "data_type": "Int"
+              }
+            },
+            {
+              "coil": "#batchFull"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#eStopNC"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "wire": "wSafe"
+            },
+            {
+              "contact": "#conveyorOverloadNC"
+            },
+            {
+              "wire": "wConvS"
+            },
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "10",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wConv"
+            },
+            {
+              "coil": "#conveyorRun"
+            }
+          ]
+        },
+        {
+          "start": "wConvS",
+          "end": "wConv",
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "20",
+                "data_type": "Int"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wConvS",
+          "end": "wConv",
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "30",
+                "data_type": "Int"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wConvS",
+          "end": "wConv",
+          "steps": [
+            {
+              "nc_contact": "#autoMode"
+            },
+            {
+              "contact": "#manConveyor"
+            }
+          ]
+        },
+        {
+          "start": "wSafe",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#airPressureOk"
+            },
+            {
+              "wire": "wAir"
+            },
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "21",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wPa"
+            },
+            {
+              "coil": "#pushACmd"
+            }
+          ]
+        },
+        {
+          "start": "wAir",
+          "end": "wPa",
+          "steps": [
+            {
+              "nc_contact": "#autoMode"
+            },
+            {
+              "contact": "#manPushA"
+            }
+          ]
+        },
+        {
+          "start": "wAir",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statStep",
+                "right": "31",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wPb"
+            },
+            {
+              "coil": "#pushBCmd"
+            }
+          ]
+        },
+        {
+          "start": "wAir",
+          "end": "wPb",
+          "steps": [
+            {
+              "nc_contact": "#autoMode"
+            },
+            {
+              "contact": "#manPushB"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "compare": {
+                "operator": ">",
+                "left": "#statStep",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wAct"
+            },
+            {
+              "nc_contact": "#pauseCmd"
+            },
+            {
+              "coil": "#running"
+            }
+          ]
+        },
+        {
+          "start": "wAct",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#pauseCmd"
+            },
+            {
+              "coil": "#paused"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statFault"
+            },
+            {
+              "coil": "#faultActive"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "#statFaultCode",
+                "out": "#faultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "#statStep",
+                "out": "#stepNo"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "#statCountA",
+                "out": "#countA"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "#statCountB",
+                "out": "#countB"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

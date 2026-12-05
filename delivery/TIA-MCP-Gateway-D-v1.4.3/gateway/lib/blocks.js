@@ -32,7 +32,7 @@ const {
   computeFilesHash,
 } = require('./utils');
 const { attachUserAction } = require('./user_actions');
-const { renderLadBlock, validateLadSpec, validateS7dclSource } = require('./lad_builder');
+const { renderLadBlock, validateLadSpec, validateS7dclSource, renderLadAsciiPreview } = require('./lad_builder');
 const {
   verifyExportedFiles,
   isOutcomeUnknownError,
@@ -398,9 +398,19 @@ function pathMatchesBlock(itemPath, blockName, targetGroup) {
   return false;
 }
 
+const UNSCOPED_DIAG_LOCATION_RE =
+  /^(?:Network(?:\s*\d+)?|Rung(?:\s*\d+)?|Line(?:\s*\d+)?|Row(?:\s*\d+)?|Segment(?:\s*\d+)?|网络(?:\s*\d+)?|梯级(?:\s*\d+)?|行(?:\s*\d+)?|Interface|Inputs?|Outputs?|InOut|Static|Temp|Constant|Block\s*title|Compiler)(?:[\s:\/,\-].*)?$/i;
+
+function isUnscopedDiagLocation(itemPath) {
+  const cleaned = String(itemPath || '').replace(/\\/g, '/').trim();
+  if (!cleaned) return true;
+  if (UNSCOPED_DIAG_LOCATION_RE.test(cleaned)) return true;
+  return false;
+}
+
 /**
  * 解析 CompileAndDiagnosePlc 结果，隔离“归属目标块错误”与“工程其他块既有错误（foreignErrors）”。
- * 只要出现 errorCount>0 / state=Error / meta.success=false 且未能 100% 归因到其他块，一律 fail-closed 视为目标块错误。
+ * 只要出现 errorCount>0 / state=Error / meta.success=false 且未能 100% 归因到其他块（含 TIA 仅报 Network N / Interface 等无块名子路径），一律 fail-closed 视为目标块错误。
  */
 function checkSclCompileDiagnostics(compileRes, targetBlockName, targetGroup) {
   const rawText = typeof compileRes === 'string' ? compileRes : textOf(compileRes);
@@ -435,7 +445,7 @@ function checkSclCompileDiagnostics(compileRes, targetBlockName, targetGroup) {
 
   for (const item of errArray) {
     const { itemPath, raw } = extractDiagFields(item);
-    if (!itemPath) {
+    if (!itemPath || isUnscopedDiagLocation(itemPath)) {
       unattributed++;
       targetErrors.push(raw);
     } else if (pathMatchesBlock(itemPath, targetBlockName, targetGroup)) {
@@ -2076,6 +2086,237 @@ function createBlockHandlers(ctx) {
     }
   }
 
+  async function checkProtectedBlockB({ up, softwarePath, block, group, rawBlockInput, args, content }) {
+    const warnings = [];
+    if (!canCallTool(up, 'GetBlockInfo')) return { allowed: true, warnings };
+    try {
+      let infoPath = group ? `${group}/${block}` : rawBlockInput;
+      if (!group && canCallTool(up, 'GetBlocksWithHierarchy')) {
+        const hierRes = await invokeTool(up, 'GetBlocksWithHierarchy', { softwarePath }, 120000);
+        if (hierRes.ok) {
+          const hier = findBlockInHierarchy(hierRes.text, block);
+          if (hier.valid && hier.match) infoPath = hier.match.originPath;
+        }
+      }
+      const infoCall = await invokeTool(up, 'GetBlockInfo', { softwarePath, blockPath: infoPath }, 120000);
+      if (infoCall.ok) {
+        const infoObj = parseLoose(infoCall.text);
+        if (infoObj && typeof infoObj === 'object') {
+          const attrs = extractBlockAttributes(infoObj.attributes ?? infoObj.Attributes);
+          const pre = {
+            exists: true,
+            blockName: block,
+            originPath: infoPath,
+            programmingLanguage: infoObj.programmingLanguage ?? infoObj.ProgrammingLanguage ?? null,
+            isSafety: Boolean(infoObj.isSafety ?? infoObj.IsSafety ?? infoObj.isFailsafe),
+            isKnowHowProtected: infoObj.isKnowHowProtected ?? infoObj.IsKnowHowProtected ?? null,
+            isLibraryInstance: Boolean(
+              infoObj.isLibraryInstance ?? infoObj.IsLibraryInstance ?? attrs.isLibraryInstance
+            ),
+          };
+          const protGuard = checkProtectedBlockGuard(pre, {
+            allow_protected_overwrite: args.allow_protected_overwrite,
+            allowProtectedOverwrite: args.allowProtectedOverwrite,
+            allow_library_instance_overwrite: args.allow_library_instance_overwrite,
+            allowLibraryInstanceOverwrite: args.allowLibraryInstanceOverwrite,
+            allow_safety_overwrite: args.allow_safety_overwrite,
+            allowSafetyOverwrite: args.allowSafetyOverwrite,
+            content,
+          });
+          if (!protGuard.allowed) {
+            return { allowed: false, code: protGuard.code, reason: protGuard.reason, preflight: pre };
+          }
+          warnings.push(...protGuard.warnings);
+        }
+      }
+    } catch {}
+    return { allowed: true, warnings };
+  }
+
+  async function executeDocWriteTransaction({
+    up,
+    softwarePath,
+    block,
+    safeBlock,
+    dir,
+    group,
+    preflight,
+    backupPolicy,
+    overwrite,
+    onCompileError,
+    warnings,
+  }) {
+    const steps = [];
+    let phase = 'preflight';
+    let failedStep = null;
+    let failureReason = '';
+    let compileDiagnostics = null;
+    const backup = { status: backupPolicy.status, path: null, metaPath: null, sha256: null, bytes: 0 };
+    let rollback = {
+      needed: false,
+      attempted: false,
+      ok: null,
+      state: 'not_needed',
+      restoredGroup: null,
+      residueRemoved: false,
+      numberBefore: preflight.pinnedBlockNumber ?? preflight.number ?? null,
+      numberAfter: null,
+      manualRecovery: null,
+      errors: [],
+    };
+
+    const recordStep = (stepPhase, tool, toolArgs, isOk, ignored, output) => {
+      steps.push({
+        server: 'b',
+        phase: stepPhase,
+        tool,
+        arguments: toolArgs,
+        ok: isOk,
+        ignored: !!ignored,
+        output: String(output || '').slice(0, 4000),
+      });
+      audit({ event: 'write', phase: stepPhase, server: 'b', tool, ok: isOk, ignored: !!ignored });
+    };
+
+    const runStep = async (stepPhase, tool, toolArgs, opts = {}) => {
+      ensureLockOwnership();
+      const r = await invokeTool(up, tool, toolArgs, opts.timeoutMs || 900000);
+      const ignored = !r.ok && isTolerableFailure(opts, r.text);
+      recordStep(stepPhase, tool, toolArgs, r.ok, ignored, r.text);
+      return { ...r, effectiveOk: r.ok || ignored };
+    };
+
+    try {
+      if (backupPolicy.shouldBackup) {
+        phase = 'backup';
+        const backupDir = ensureDir(path.join(OUTBOX_DIR, `${stamp()}_${safeBlock}_backup`));
+        const expArgs = { softwarePath, blockPath: preflight.originPath, exportPath: backupDir, preservePath: false };
+        const exp = await runStep('backup', 'ExportBlock', expArgs, { timeoutMs: 600000 });
+        if (!exp.effectiveOk) {
+          backup.status = 'failed';
+          failedStep = 'ExportBlock';
+          failureReason = `备份导出失败，已在覆写前中止：${exp.text.slice(0, 600)}`;
+          return failJson(failureReason, { executed: false, phase, failedStep, preflight, backup, rollback, warnings, steps });
+        }
+        const verified = verifyBackupXml(backupDir, preflight.blockName || block, {
+          ts: new Date().toISOString(),
+          softwarePath,
+          blockName: preflight.blockName || block,
+          originPath: preflight.originPath,
+          originGroup: preflight.originGroup || '',
+          targetGroup: preflight.targetGroup || '',
+          blockType: preflight.blockType,
+          pinnedBlockNumber: preflight.pinnedBlockNumber,
+          isConsistent: preflight.isConsistent,
+        });
+        if (!verified.ok) {
+          backup.status = 'failed';
+          failedStep = 'VerifyBackup';
+          failureReason = `备份校验失败，已在覆写前中止：${verified.error}`;
+          return failJson(failureReason, { executed: false, phase, failedStep, preflight, backup, rollback, warnings, steps });
+        }
+        backup.status = 'created';
+        backup.path = verified.xmlPath;
+        backup.metaPath = verified.metaPath;
+        backup.sha256 = verified.sha256;
+        backup.bytes = verified.bytes;
+      }
+
+      phase = 'imported';
+      const impArgs = {
+        softwarePath,
+        groupPath: group,
+        importPath: dir,
+        fileNameWithoutExtension: safeBlock,
+        importOption: overwrite ? 'Override' : 'None',
+      };
+      const impRes = await runStep('imported', 'ImportFromDocuments', impArgs, { timeoutMs: 600000 });
+      if (!impRes.effectiveOk) {
+        failedStep = 'ImportFromDocuments';
+        failureReason = `ImportFromDocuments 导入失败：${impRes.text.slice(0, 600)}`;
+        return failJson(failureReason, { executed: false, phase, failedStep, preflight, backup, rollback, warnings, steps });
+      }
+
+      phase = 'compiled';
+      ensureLockOwnership();
+      const cmpArgs = { softwarePath };
+      const cmpCall = await invokeTool(up, 'CompileAndDiagnosePlc', cmpArgs, 900000);
+      compileDiagnostics = checkSclCompileDiagnostics(
+        cmpCall.res || cmpCall.text,
+        preflight.blockName || block,
+        preflight.targetGroup || ''
+      );
+      recordStep('compiled', 'CompileAndDiagnosePlc', cmpArgs, !compileDiagnostics.hasTargetErrors, false, cmpCall.text);
+
+      if (compileDiagnostics.hasTargetErrors) {
+        failedStep = 'CompileAndDiagnosePlc';
+        failureReason = `S7DCL/LAD 编译未通过：${compileDiagnostics.targetErrors.slice(0, 3).join(' | ')}`;
+        if (onCompileError === 'keep') {
+          rollback = { ...rollback, needed: false, attempted: false, state: 'skipped_on_compile_error_keep' };
+        } else {
+          rollback = await performRollback({ up, softwarePath, block, preflight, backup, failedStep, steps, recordStep });
+        }
+        return failJson(failureReason, {
+          executed: false,
+          phase,
+          failedStep,
+          preflight,
+          backup,
+          rollback,
+          compileDiagnostics,
+          warnings,
+          steps,
+        });
+      }
+
+      const pending = readPendingRecovery();
+      if (
+        pending &&
+        !pending.corrupt &&
+        pending.block &&
+        String(pending.block).toLowerCase() === String(block).toLowerCase() &&
+        (!pending.softwarePath || pending.softwarePath === softwarePath)
+      ) {
+        clearPendingRecovery('overwrite-succeeded');
+      }
+
+      return ok({
+        executed: true,
+        transactional: true,
+        phase,
+        preflight,
+        backup,
+        rollback,
+        compileDiagnostics,
+        warnings,
+        steps,
+      });
+    } catch (e) {
+      failedStep = failedStep || phase;
+      failureReason = e.message || String(e);
+      if (backup.path) {
+        writePendingRecovery({
+          ts: new Date().toISOString(),
+          phase,
+          softwarePath,
+          block,
+          originPath: preflight.originPath,
+          originGroup: preflight.originGroup || '',
+          backupXmlPath: backup.path,
+          backupMetaPath: backup.metaPath,
+          sha256: backup.sha256,
+          reason: `S7DCL/LAD 事务在 ${phase} 阶段异常中断：${failureReason}`,
+          manualRecovery: {
+            tool: 'ImportBlock',
+            arguments: { softwarePath, groupPath: preflight.originGroup || '', importPath: backup.path },
+          },
+        });
+        rollback = { ...rollback, needed: true, attempted: false, ok: false, state: 'aborted_lock_lost' };
+      }
+      return failJson(failureReason, { executed: false, phase, failedStep, preflight, backup, rollback, warnings, steps });
+    }
+  }
+
   async function handleWriteBlock(args) {
     const active = getActive();
     if (!active) return fail('还没有活动上游，先 d_connect');
@@ -2421,9 +2662,10 @@ function createBlockHandlers(ctx) {
         spec = { ...spec, name: block };
       }
 
+      const bDialect = spec.dialect || (active === 'b' && up && String(up.activeVariant || '') === '21' ? 'v21' : 'v20');
       let renderedLad;
       try {
-        renderedLad = validateLadSpec(spec);
+        renderedLad = validateLadSpec(spec, { dialect: bDialect });
       } catch (e) {
         return failJson(`lad-spec 静态校验未通过：${e.message}`, {
           executed: false,
@@ -2456,18 +2698,124 @@ function createBlockHandlers(ctx) {
       }
 
       if (active === 'b') {
+        const softwarePath = args.plc || 'PLC';
+        const ladWarnings = [...(renderedLad.warnings || [])];
+        if (overwrite) {
+          const prot = await checkProtectedBlockB({
+            up,
+            softwarePath,
+            block,
+            group,
+            rawBlockInput,
+            args,
+            content: renderedLad.s7dcl,
+          });
+          if (!prot.allowed) {
+            return failJson(prot.reason, {
+              executed: false,
+              phase: 'preflight',
+              reason: prot.code,
+              preflight: prot.preflight,
+            });
+          }
+          ladWarnings.push(...prot.warnings);
+        }
+
         const safeBlock = slug(block);
         const dir = ensureDir(path.join(INBOX_DIR, `${stamp()}_${safeBlock}`));
         const s7dclPath = path.join(dir, `${safeBlock}.s7dcl`);
         const s7resPath = path.join(dir, `${safeBlock}.s7res`);
         const written = writeBlockFile(s7dclPath, renderedLad.s7dcl, 's7dcl');
         const resFile = writeBlockFile(s7resPath, args.res_content || renderedLad.resContent, 's7dcl');
+        const wantTransactional = args.transactional === true || args.on_compile_error !== undefined || args.onCompileError !== undefined;
+
+        if (wantTransactional) {
+          const isConfirm = args.confirm === true;
+          const probeRes = await probeBlockPreflight({
+            up,
+            softwarePath,
+            block,
+            requestedGroup: group,
+            ancillaryDecls: [],
+            isConfirm,
+          });
+          if (!probeRes.ok) {
+            return failJson(probeRes.error, { executed: false, phase: 'preflight', preflight: probeRes.preflight });
+          }
+          const preflight = probeRes.preflight;
+          const backupPolicy = decideBackupPolicy(preflight, {
+            overwrite,
+            allow_unbacked_overwrite: args.allow_unbacked_overwrite,
+            allowUnbackedOverwrite: args.allowUnbackedOverwrite,
+          });
+          if (!backupPolicy.allowed) {
+            return failJson(backupPolicy.reason, {
+              executed: false,
+              phase: 'preflight',
+              preflight,
+              backup: { status: backupPolicy.status },
+            });
+          }
+          if (!isConfirm) {
+            const txPlan = [];
+            if (backupPolicy.shouldBackup) {
+              txPlan.push({
+                server: 'b',
+                tool: 'ExportBlock',
+                arguments: { softwarePath, blockPath: preflight.originPath, exportPath: `<OUTBOX_DIR>/${stamp()}_${safeBlock}_backup`, preservePath: false },
+              });
+            }
+            txPlan.push(
+              {
+                server: 'b',
+                tool: 'ImportFromDocuments',
+                arguments: {
+                  softwarePath,
+                  groupPath: group,
+                  importPath: dir,
+                  fileNameWithoutExtension: safeBlock,
+                  importOption: overwrite ? 'Override' : 'None',
+                },
+              },
+              { server: 'b', tool: 'CompileAndDiagnosePlc', arguments: { softwarePath } }
+            );
+            return ok({
+              prepared: written,
+              resFile,
+              dialect: renderedLad.dialect,
+              renderedS7dcl: renderedLad.s7dcl,
+              written_source_hash: writtenSourceHash,
+              transactional: true,
+              preflight,
+              backup: { status: backupPolicy.status, reason: backupPolicy.reason },
+              ...(ladWarnings.length ? { warnings: ladWarnings } : {}),
+              plan: txPlan,
+              note: '这是事务模式 lad-spec 写入计划（含 XML 备份 + 编译门 + 失败自动回滚）。确认后带 confirm:true 重放。',
+            });
+          }
+          const onCompileError = args.on_compile_error === 'keep' || args.onCompileError === 'keep' ? 'keep' : 'rollback';
+          const txRes = await executeDocWriteTransaction({
+            up,
+            softwarePath,
+            block,
+            safeBlock,
+            dir,
+            group,
+            preflight,
+            backupPolicy,
+            overwrite,
+            onCompileError,
+            warnings: ladWarnings,
+          });
+          return finalizeWriteResult(txRes, { submittedComparableText: renderedLad.s7dcl });
+        }
+
         const plan = [
           {
             server: 'b',
             tool: 'ImportFromDocuments',
             arguments: {
-              softwarePath: args.plc || 'PLC',
+              softwarePath,
               groupPath: group,
               importPath: dir,
               fileNameWithoutExtension: safeBlock,
@@ -2479,8 +2827,10 @@ function createBlockHandlers(ctx) {
           return ok({
             prepared: written,
             resFile,
+            dialect: renderedLad.dialect,
             renderedS7dcl: renderedLad.s7dcl,
             written_source_hash: writtenSourceHash,
+            ...(ladWarnings.length ? { warnings: ladWarnings } : {}),
             plan,
             note: '这是 lad-spec 编译为 .s7dcl 的写入计划，已通过静态防崩校验并生成配对 .s7res。确认后带 confirm:true 重放。',
           });
@@ -2728,75 +3078,6 @@ function createBlockHandlers(ctx) {
       return finalizeWriteResult(sclRes);
     }
 
-    if (format === 's7dcl') {
-      const s7Check = validateS7dclSource(content);
-      if (!s7Check.ok) {
-        return failJson(`s7dcl 静态校验未通过（已提前拦截防 TIA 导入失败或崩溃）：${s7Check.errors.join('；')}`, {
-          executed: false,
-          phase: 'preflight',
-          format: 's7dcl',
-          validationErrors: s7Check.errors,
-        });
-      }
-    }
-
-    const guardWarnings = [];
-    if (active === 'b' && overwrite && canCallTool(up, 'GetBlockInfo')) {
-      try {
-        const softwarePath = args.plc || 'PLC';
-        let infoPath = group ? `${group}/${block}` : rawBlockInput;
-        if (!group && canCallTool(up, 'GetBlocksWithHierarchy')) {
-          const hierRes = await invokeTool(up, 'GetBlocksWithHierarchy', { softwarePath }, 120000);
-          if (hierRes.ok) {
-            const hier = findBlockInHierarchy(hierRes.text, block);
-            if (hier.valid && hier.match) infoPath = hier.match.originPath;
-          }
-        }
-        const infoCall = await invokeTool(up, 'GetBlockInfo', { softwarePath, blockPath: infoPath }, 120000);
-        if (infoCall.ok) {
-          const infoObj = parseLoose(infoCall.text);
-          if (infoObj && typeof infoObj === 'object') {
-            const attrs = extractBlockAttributes(infoObj.attributes ?? infoObj.Attributes);
-            const pre = {
-              exists: true,
-              blockName: block,
-              originPath: infoPath,
-              programmingLanguage: infoObj.programmingLanguage ?? infoObj.ProgrammingLanguage ?? null,
-              isSafety: Boolean(infoObj.isSafety ?? infoObj.IsSafety ?? infoObj.isFailsafe),
-              isKnowHowProtected: infoObj.isKnowHowProtected ?? infoObj.IsKnowHowProtected ?? null,
-              isLibraryInstance: Boolean(
-                infoObj.isLibraryInstance ?? infoObj.IsLibraryInstance ?? attrs.isLibraryInstance
-              ),
-            };
-            const protGuard = checkProtectedBlockGuard(pre, {
-              allow_protected_overwrite: args.allow_protected_overwrite,
-              allowProtectedOverwrite: args.allowProtectedOverwrite,
-              allow_library_instance_overwrite: args.allow_library_instance_overwrite,
-              allowLibraryInstanceOverwrite: args.allowLibraryInstanceOverwrite,
-              allow_safety_overwrite: args.allow_safety_overwrite,
-              allowSafetyOverwrite: args.allowSafetyOverwrite,
-              content,
-            });
-            if (!protGuard.allowed) {
-              return failJson(protGuard.reason, {
-                executed: false,
-                phase: 'preflight',
-                reason: protGuard.code,
-                preflight: pre,
-              });
-            }
-            guardWarnings.push(...protGuard.warnings);
-          }
-        }
-      } catch {}
-    }
-
-    const safeBlock = slug(block);
-    const dir = ensureDir(path.join(INBOX_DIR, `${stamp()}_${safeBlock}`));
-    const fileName = `${safeBlock}${EXT_BY_FORMAT[format]}`;
-    const filePath = path.join(dir, fileName);
-    const written = writeBlockFile(filePath, content, format);
-
     let resContent = args.res_content || autoPatchedResContent;
     let resAutoLoadedFrom = null;
     if (format === 's7dcl' && !resContent && resolvedSourcePath) {
@@ -2808,10 +3089,70 @@ function createBlockHandlers(ctx) {
         } catch {}
       }
     }
+
+    const s7dclWarnings = [];
+    if (format === 's7dcl') {
+      const bDialect = active === 'b' && up && String(up.activeVariant || '') === '21' ? 'v21' : 'v20';
+      const s7Check = validateS7dclSource(content, {
+        ...(resContent ? { resContent } : {}),
+        dialect: bDialect,
+      });
+      if (!s7Check.ok) {
+        return failJson(`s7dcl 静态校验未通过（已提前拦截防 TIA 导入失败或崩溃）：${s7Check.errors.join('；')}`, {
+          executed: false,
+          phase: 'preflight',
+          format: 's7dcl',
+          validationErrors: s7Check.errors,
+        });
+      }
+      if (Array.isArray(s7Check.warnings) && s7Check.warnings.length > 0) {
+        s7dclWarnings.push(...s7Check.warnings);
+      }
+      if (active === 'b' && !resContent && /\bS7_(?:NetworkTitle|BlockTitle|NetworkComment|BlockComment)\s*:=\s*"MLC_/i.test(content)) {
+        return failJson(
+          '.s7dcl 引用了 MLC_* 多语言资源 ID，但未提供 res_content 且未找到同目录配对 .s7res；请传入 res_content 或改用 format="lad-spec"。',
+          { executed: false, phase: 'preflight', format: 's7dcl', reason: 'missing_s7res_for_mlc' }
+        );
+      }
+    }
+
+    const guardWarnings = [...s7dclWarnings];
+    if (active === 'b' && overwrite) {
+      const prot = await checkProtectedBlockB({
+        up,
+        softwarePath: args.plc || 'PLC',
+        block,
+        group,
+        rawBlockInput,
+        args,
+        content,
+      });
+      if (!prot.allowed) {
+        return failJson(prot.reason, {
+          executed: false,
+          phase: 'preflight',
+          reason: prot.code,
+          preflight: prot.preflight,
+        });
+      }
+      guardWarnings.push(...prot.warnings);
+    }
+
+    const safeBlock = slug(block);
+    const dir = ensureDir(path.join(INBOX_DIR, `${stamp()}_${safeBlock}`));
+    const fileName = `${safeBlock}${EXT_BY_FORMAT[format]}`;
+    const filePath = path.join(dir, fileName);
+    const written = writeBlockFile(filePath, content, format);
+
     let resFile = null;
-    if (format === 's7dcl' && resContent) {
-      const resPath = path.join(dir, `${safeBlock}.s7res`);
-      resFile = writeBlockFile(resPath, resContent, 's7dcl');
+    let resAutoPlaceholder = false;
+    if (format === 's7dcl') {
+      const effectiveRes = resContent || (active === 'b' ? '<root />' : null);
+      if (effectiveRes) {
+        const resPath = path.join(dir, `${safeBlock}.s7res`);
+        resFile = writeBlockFile(resPath, effectiveRes, 's7dcl');
+        if (!resContent) resAutoPlaceholder = true;
+      }
     }
 
     const plan = [];
@@ -2883,6 +3224,77 @@ function createBlockHandlers(ctx) {
       return fail('C 写块需要先 plc_read 拿 contentHash，再 plc_write 带 expectedContentHash，请用 d_call 分两步做。');
     }
 
+    if (active === 'b' && format === 's7dcl' && (args.transactional === true || args.on_compile_error !== undefined || args.onCompileError !== undefined)) {
+      const softwarePath = args.plc || 'PLC';
+      const isConfirm = args.confirm === true;
+      const probeRes = await probeBlockPreflight({
+        up,
+        softwarePath,
+        block,
+        requestedGroup: group,
+        ancillaryDecls: [],
+        isConfirm,
+      });
+      if (!probeRes.ok) {
+        return failJson(probeRes.error, { executed: false, phase: 'preflight', preflight: probeRes.preflight });
+      }
+      const preflight = probeRes.preflight;
+      const backupPolicy = decideBackupPolicy(preflight, {
+        overwrite,
+        allow_unbacked_overwrite: args.allow_unbacked_overwrite,
+        allowUnbackedOverwrite: args.allowUnbackedOverwrite,
+      });
+      if (!backupPolicy.allowed) {
+        return failJson(backupPolicy.reason, {
+          executed: false,
+          phase: 'preflight',
+          preflight,
+          backup: { status: backupPolicy.status },
+        });
+      }
+      if (!isConfirm) {
+        const txPlan = [];
+        if (backupPolicy.shouldBackup) {
+          txPlan.push({
+            server: 'b',
+            tool: 'ExportBlock',
+            arguments: { softwarePath, blockPath: preflight.originPath, exportPath: `<OUTBOX_DIR>/${stamp()}_${safeBlock}_backup`, preservePath: false },
+          });
+        }
+        txPlan.push(...plan, { server: 'b', tool: 'CompileAndDiagnosePlc', arguments: { softwarePath } });
+        return ok({
+          prepared: written,
+          written_source_hash: writtenSourceHash,
+          ...(patchInfo ? { patch: patchInfo } : {}),
+          ...(guardWarnings.length ? { warnings: guardWarnings } : {}),
+          resFile,
+          ...(resAutoLoadedFrom ? { resAutoLoadedFrom } : {}),
+          transactional: true,
+          preflight,
+          backup: { status: backupPolicy.status, reason: backupPolicy.reason },
+          plan: txPlan,
+          note:
+            '这是事务模式 .s7dcl 写入计划（含 XML 备份 + 编译门 + 失败自动回滚）。确认后带 confirm:true 重放。' +
+            (resAutoPlaceholder ? ' 注意：未传 res_content，已自动写入占位 <root /> .s7res。' : ''),
+        });
+      }
+      const onCompileError = args.on_compile_error === 'keep' || args.onCompileError === 'keep' ? 'keep' : 'rollback';
+      const txRes = await executeDocWriteTransaction({
+        up,
+        softwarePath,
+        block,
+        safeBlock,
+        dir,
+        group,
+        preflight,
+        backupPolicy,
+        overwrite,
+        onCompileError,
+        warnings: guardWarnings,
+      });
+      return finalizeWriteResult(txRes);
+    }
+
     if (args.confirm !== true) {
       return ok({
         prepared: written,
@@ -2895,7 +3307,7 @@ function createBlockHandlers(ctx) {
         note:
           '这是写入计划，文件已按编码规则落盘。确认后带 confirm:true 重放。' +
           (format === 's7dcl' && !resContent
-            ? ' 注意：s7dcl 若含标题/中文注释，需要同时提供 res_content（或同目录配对 .s7res），否则导入会失败。'
+            ? ' 注意：未传 res_content，已自动生成占位 <root /> .s7res；若含标题/中文注释请在 V21 下显式提供 res_content（或同目录配对 .s7res）。'
             : '') +
           (active === 'b' && format === 'xml' && !overwrite
             ? ' 注意：B 的 XML 导入固定以 Override 方式执行，不支持 overwrite:false。'
@@ -2928,4 +3340,5 @@ module.exports = {
   renderLadBlock,
   validateLadSpec,
   validateS7dclSource,
+  renderLadAsciiPreview,
 };

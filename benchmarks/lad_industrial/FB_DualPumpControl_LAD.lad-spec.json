@@ -1,0 +1,848 @@
+{
+  "name": "FB_DualPumpControl_LAD",
+  "kind": "FB",
+  "interface": {
+    "input": {
+      "autoMode": "Bool",
+      "startCmd": "Bool",
+      "stopCmd": "Bool",
+      "eStopNC": "Bool",
+      "faultReset": "Bool",
+      "waterLevelOk": "Bool",
+      "pump1OverloadNC": "Bool",
+      "pump2OverloadNC": "Bool",
+      "rawPressure": "Int",
+      "lowPressBar": "Real",
+      "highPressBar": "Real",
+      "switchDeadband": "Time",
+      "dryRunDelay": "Time",
+      "manPump1": "Bool",
+      "manPump2": "Bool"
+    },
+    "output": {
+      "pump1Run": "Bool",
+      "pump2Run": "Bool",
+      "pressureBar": "Real",
+      "activeDutyPump": "Int",
+      "systemRunning": "Bool",
+      "faultActive": "Bool",
+      "faultCode": "Int",
+      "sensorFault": "Bool",
+      "dryRunFault": "Bool"
+    },
+    "static": {
+      "statAutoRun": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statDutyPump": {
+        "type": "Int",
+        "default": "1"
+      },
+      "statDemandActive": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statSwitching": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statFault": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statFaultCode": {
+        "type": "Int",
+        "default": "0"
+      },
+      "statSensorFault": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "statDryRunFault": {
+        "type": "Bool",
+        "default": "FALSE"
+      },
+      "tonDryRun": "TON_TIME",
+      "tonDeadband": "TON_TIME"
+    },
+    "temp": {
+      "tempNorm": "Real",
+      "tempPress": "Real",
+      "tempOldDuty": "Int"
+    }
+  },
+  "networks": [
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "norm_x": {
+                "src_type": "Int",
+                "dest_type": "Real",
+                "min": "0",
+                "value": "#rawPressure",
+                "max": "27648",
+                "out": "#tempNorm"
+              }
+            },
+            {
+              "scale_x": {
+                "src_type": "Real",
+                "dest_type": "Real",
+                "min": "0.0",
+                "value": "#tempNorm",
+                "max": "10.0",
+                "out": "#tempPress"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "<",
+                "left": "#rawPressure",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wBadAi"
+            },
+            {
+              "set_coil": "#statSensorFault"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": "wBadAi",
+          "steps": [
+            {
+              "compare": {
+                "operator": ">",
+                "left": "#rawPressure",
+                "right": "30000",
+                "data_type": "Int"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#statSensorFault"
+            },
+            {
+              "move": {
+                "in": "#tempPress",
+                "out": "#pressureBar"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statSensorFault"
+            },
+            {
+              "move": {
+                "in": "0.0",
+                "out": "#pressureBar"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "nc_contact": "#waterLevelOk"
+            },
+            {
+              "contact": "#eStopNC"
+            },
+            {
+              "ton": {
+                "instance": "#tonDryRun",
+                "pt": "#dryRunDelay"
+              }
+            },
+            {
+              "set_coil": "#statDryRunFault"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#eStopNC"
+            },
+            {
+              "wire": "wF1"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "wF1",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "1",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statSensorFault"
+            },
+            {
+              "wire": "wF2"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "wF2",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "2",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statDryRunFault"
+            },
+            {
+              "wire": "wF3"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "wF3",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "3",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#pump1OverloadNC"
+            },
+            {
+              "nc_contact": "#pump2OverloadNC"
+            },
+            {
+              "wire": "wF4"
+            },
+            {
+              "set_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "wF4",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "4",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#faultReset"
+            },
+            {
+              "contact": "#eStopNC"
+            },
+            {
+              "contact": "#waterLevelOk"
+            },
+            {
+              "compare": {
+                "operator": ">=",
+                "left": "#rawPressure",
+                "right": "0",
+                "data_type": "Int"
+              }
+            },
+            {
+              "compare": {
+                "operator": "<=",
+                "left": "#rawPressure",
+                "right": "30000",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wRstSafe"
+            },
+            {
+              "contact": "#pump1OverloadNC"
+            },
+            {
+              "wire": "wPumpOk"
+            },
+            {
+              "reset_coil": "#statFault"
+            }
+          ]
+        },
+        {
+          "start": "wRstSafe",
+          "end": "wPumpOk",
+          "steps": [
+            {
+              "contact": "#pump2OverloadNC"
+            }
+          ]
+        },
+        {
+          "start": "wPumpOk",
+          "end": null,
+          "steps": [
+            {
+              "reset_coil": "#statSensorFault"
+            }
+          ]
+        },
+        {
+          "start": "wPumpOk",
+          "end": null,
+          "steps": [
+            {
+              "reset_coil": "#statDryRunFault"
+            }
+          ]
+        },
+        {
+          "start": "wPumpOk",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "0",
+                "out": "#statFaultCode"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#startCmd"
+            },
+            {
+              "wire": "wRun"
+            },
+            {
+              "contact": "#autoMode"
+            },
+            {
+              "nc_contact": "#stopCmd"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "coil": "#statAutoRun"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": "wRun",
+          "steps": [
+            {
+              "contact": "#statAutoRun"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "nc_contact": "#statAutoRun"
+            },
+            {
+              "wire": "wOff"
+            },
+            {
+              "reset_coil": "#statDemandActive"
+            }
+          ]
+        },
+        {
+          "start": "wOff",
+          "end": null,
+          "steps": [
+            {
+              "reset_coil": "#statSwitching"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#statAutoRun"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "compare": {
+                "operator": "<",
+                "left": "#tempPress",
+                "right": "#lowPressBar",
+                "data_type": "Real"
+              }
+            },
+            {
+              "set_coil": "#statDemandActive"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statAutoRun"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "contact": "#statDemandActive"
+            },
+            {
+              "compare": {
+                "operator": ">",
+                "left": "#tempPress",
+                "right": "#highPressBar",
+                "data_type": "Real"
+              }
+            },
+            {
+              "wire": "wAlt"
+            },
+            {
+              "reset_coil": "#statDemandActive"
+            }
+          ]
+        },
+        {
+          "start": "wAlt",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "#statDutyPump",
+                "out": "#tempOldDuty"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wAlt",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#tempOldDuty",
+                "right": "1",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#pump2OverloadNC"
+            },
+            {
+              "move": {
+                "in": "2",
+                "out": "#statDutyPump"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wAlt",
+          "end": null,
+          "steps": [
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#tempOldDuty",
+                "right": "2",
+                "data_type": "Int"
+              }
+            },
+            {
+              "contact": "#pump1OverloadNC"
+            },
+            {
+              "move": {
+                "in": "1",
+                "out": "#statDutyPump"
+              }
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#statAutoRun"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statDutyPump",
+                "right": "1",
+                "data_type": "Int"
+              }
+            },
+            {
+              "nc_contact": "#pump1OverloadNC"
+            },
+            {
+              "contact": "#pump2OverloadNC"
+            },
+            {
+              "wire": "wFail1"
+            },
+            {
+              "move": {
+                "in": "2",
+                "out": "#statDutyPump"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wFail1",
+          "end": null,
+          "steps": [
+            {
+              "set_coil": "#statSwitching"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statAutoRun"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statDutyPump",
+                "right": "2",
+                "data_type": "Int"
+              }
+            },
+            {
+              "nc_contact": "#pump2OverloadNC"
+            },
+            {
+              "contact": "#pump1OverloadNC"
+            },
+            {
+              "wire": "wFail2"
+            },
+            {
+              "move": {
+                "in": "1",
+                "out": "#statDutyPump"
+              }
+            }
+          ]
+        },
+        {
+          "start": "wFail2",
+          "end": null,
+          "steps": [
+            {
+              "set_coil": "#statSwitching"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statSwitching"
+            },
+            {
+              "ton": {
+                "instance": "#tonDeadband",
+                "pt": "#switchDeadband"
+              }
+            },
+            {
+              "reset_coil": "#statSwitching"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#eStopNC"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "wire": "wSafe"
+            },
+            {
+              "contact": "#pump1OverloadNC"
+            },
+            {
+              "wire": "wP1Safe"
+            },
+            {
+              "contact": "#statAutoRun"
+            },
+            {
+              "contact": "#statDemandActive"
+            },
+            {
+              "nc_contact": "#statSwitching"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statDutyPump",
+                "right": "1",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wP1"
+            },
+            {
+              "coil": "#pump1Run"
+            }
+          ]
+        },
+        {
+          "start": "wP1Safe",
+          "end": "wP1",
+          "steps": [
+            {
+              "nc_contact": "#autoMode"
+            },
+            {
+              "contact": "#manPump1"
+            }
+          ]
+        },
+        {
+          "start": "wSafe",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#pump2OverloadNC"
+            },
+            {
+              "wire": "wP2Safe"
+            },
+            {
+              "contact": "#statAutoRun"
+            },
+            {
+              "contact": "#statDemandActive"
+            },
+            {
+              "nc_contact": "#statSwitching"
+            },
+            {
+              "compare": {
+                "operator": "==",
+                "left": "#statDutyPump",
+                "right": "2",
+                "data_type": "Int"
+              }
+            },
+            {
+              "wire": "wP2"
+            },
+            {
+              "coil": "#pump2Run"
+            }
+          ]
+        },
+        {
+          "start": "wP2Safe",
+          "end": "wP2",
+          "steps": [
+            {
+              "nc_contact": "#autoMode"
+            },
+            {
+              "contact": "#manPump2"
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "rungs": [
+        {
+          "steps": [
+            {
+              "contact": "#statAutoRun"
+            },
+            {
+              "nc_contact": "#statFault"
+            },
+            {
+              "coil": "#systemRunning"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statFault"
+            },
+            {
+              "coil": "#faultActive"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statSensorFault"
+            },
+            {
+              "coil": "#sensorFault"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "contact": "#statDryRunFault"
+            },
+            {
+              "coil": "#dryRunFault"
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "#statFaultCode",
+                "out": "#faultCode"
+              }
+            }
+          ]
+        },
+        {
+          "start": "powerrail",
+          "end": null,
+          "steps": [
+            {
+              "move": {
+                "in": "#statDutyPump",
+                "out": "#activeDutyPump"
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

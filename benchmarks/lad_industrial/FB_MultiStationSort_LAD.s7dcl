@@ -1,0 +1,383 @@
+﻿{ S7_Optimized := "TRUE"; S7_Language := "LAD" }
+FUNCTION_BLOCK "FB_MultiStationSort_LAD"
+    VAR_INPUT
+        autoMode : Bool;
+        startCmd : Bool;
+        stopCmd : Bool;
+        pauseCmd : Bool;
+        eStopNC : Bool;
+        faultReset : Bool;
+        airPressureOk : Bool;
+        conveyorOverloadNC : Bool;
+        entrySensor : Bool;
+        heightHighSensor : Bool;
+        stationASensor : Bool;
+        stationBSensor : Bool;
+        pushAExtLim : Bool;
+        pushARetLim : Bool;
+        pushBExtLim : Bool;
+        pushBRetLim : Bool;
+        pushTimeout : Time;
+        batchTarget : Int;
+        clearCount : Bool;
+        manConveyor : Bool;
+        manPushA : Bool;
+        manPushB : Bool;
+    END_VAR
+    VAR_OUTPUT
+        conveyorRun : Bool;
+        pushACmd : Bool;
+        pushBCmd : Bool;
+        running : Bool;
+        paused : Bool;
+        faultActive : Bool;
+        faultCode : Int;
+        stepNo : Int;
+        countA : Int;
+        countB : Int;
+        batchFull : Bool;
+    END_VAR
+    VAR
+        statStep : Int := 0;
+        statFault : Bool := FALSE;
+        statFaultCode : Int := 0;
+        statStopReq : Bool := FALSE;
+        statStartEdge : Bool := FALSE;
+        statEdgeA : Bool := FALSE;
+        statEdgeB : Bool := FALSE;
+        statCountA : Int := 0;
+        statCountB : Int := 0;
+        tonPushTimeout : TON_TIME;
+    END_VAR
+    VAR_TEMP
+        tempTotal : Int;
+        tempDoneCycle : Bool;
+    END_VAR
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            I_Contact( #eStopNC )
+            wire#w1
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#w1
+            Move{ Card := 1; DisableENO := TRUE }(IN := 1, OUT1 => #statFaultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            I_Contact( #airPressureOk )
+            wire#w2
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#w2
+            Move{ Card := 1; DisableENO := TRUE }(IN := 2, OUT1 => #statFaultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            I_Contact( #conveyorOverloadNC )
+            wire#w3
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#w3
+            Move{ Card := 1; DisableENO := TRUE }(IN := 3, OUT1 => #statFaultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #pushAExtLim )
+            Contact( #pushARetLim )
+            wire#w4
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #pushBExtLim )
+            Contact( #pushBRetLim )
+        END_RUNG wire#w4
+        RUNG wire#w4
+            Move{ Card := 1; DisableENO := TRUE }(IN := 4, OUT1 => #statFaultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #tonPushTimeout.Q )
+            wire#w5
+            S_Coil( #statFault )
+        END_RUNG
+        RUNG wire#w5
+            Move{ Card := 1; DisableENO := TRUE }(IN := 5, OUT1 => #statFaultCode)
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #faultReset )
+            Contact( #eStopNC )
+            Contact( #airPressureOk )
+            Contact( #conveyorOverloadNC )
+            I_Contact( #startCmd )
+            wire#wOk
+            R_Coil( #statFault )
+        END_RUNG
+        RUNG wire#wOk
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0, OUT1 => #statFaultCode)
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            I_Contact( #autoMode )
+            wire#w1
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statFault )
+        END_RUNG wire#w1
+        RUNG wire#w1
+            R_Coil( #statStopReq )
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #autoMode )
+            I_Contact( #statFault )
+            Gt{ SrcType := Int }(IN1 := #statStep, IN2 := 0)
+            Contact( #stopCmd )
+            S_Coil( #statStopReq )
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #autoMode )
+            wire#wClrDone
+            R_Coil( #tempDoneCycle )
+        END_RUNG
+        RUNG wire#powerrail
+            I_Contact( #autoMode )
+        END_RUNG wire#wClrDone
+        RUNG wire#powerrail
+            Contact( #autoMode )
+            I_Contact( #statFault )
+            I_Contact( #pauseCmd )
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 22)
+            Contact( #pushARetLim )
+            PBox( #statEdgeA )
+            wire#wA
+            Add{ Card := 2; SrcType := Int; DisableENO := TRUE }(IN1 := #statCountA, IN2 := 1, OUT => #statCountA)
+        END_RUNG
+        RUNG wire#wA
+            S_Coil( #tempDoneCycle )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #autoMode )
+            I_Contact( #statFault )
+            I_Contact( #pauseCmd )
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 32)
+            Contact( #pushBRetLim )
+            PBox( #statEdgeB )
+            wire#wB
+            Add{ Card := 2; SrcType := Int; DisableENO := TRUE }(IN1 := #statCountB, IN2 := 1, OUT => #statCountB)
+        END_RUNG
+        RUNG wire#wB
+            S_Coil( #tempDoneCycle )
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Add{ Card := 2; SrcType := Int; DisableENO := TRUE }(IN1 := #statCountA, IN2 := #statCountB, OUT => #tempTotal)
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #tempDoneCycle )
+            wire#wEnd
+            Contact( #statStopReq )
+            wire#wStop
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wEnd
+            Gt{ SrcType := Int }(IN1 := #batchTarget, IN2 := 0)
+            Ge{ SrcType := Int }(IN1 := #tempTotal, IN2 := #batchTarget)
+        END_RUNG wire#wStop
+        RUNG wire#wStop
+            R_Coil( #statStopReq )
+        END_RUNG
+        RUNG wire#wEnd
+            I_Contact( #statStopReq )
+            Lt{ SrcType := Int }(IN1 := #tempTotal, IN2 := #batchTarget)
+            Move{ Card := 1; DisableENO := TRUE }(IN := 10, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wEnd
+            I_Contact( #statStopReq )
+            Le{ SrcType := Int }(IN1 := #batchTarget, IN2 := 0)
+            Move{ Card := 1; DisableENO := TRUE }(IN := 10, OUT1 => #statStep)
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #autoMode )
+            I_Contact( #statFault )
+            I_Contact( #pauseCmd )
+            wire#wRun
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 21)
+            Contact( #pushAExtLim )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 22, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wRun
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 20)
+            Contact( #stationASensor )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 21, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wRun
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 31)
+            Contact( #pushBExtLim )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 32, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wRun
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 30)
+            Contact( #stationBSensor )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 31, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wRun
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 10)
+            Contact( #entrySensor )
+            wire#wEnt
+            Contact( #heightHighSensor )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 20, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wEnt
+            I_Contact( #heightHighSensor )
+            Move{ Card := 1; DisableENO := TRUE }(IN := 30, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wRun
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 0)
+            I_Contact( #stopCmd )
+            Contact( #startCmd )
+            PBox( #statStartEdge )
+            wire#wS0
+            Move{ Card := 1; DisableENO := TRUE }(IN := 10, OUT1 => #statStep)
+        END_RUNG
+        RUNG wire#wS0
+            R_Coil( #statStopReq )
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #autoMode )
+            I_Contact( #statFault )
+            I_Contact( #pauseCmd )
+            wire#wEnT
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 21)
+            wire#wCyl
+            #tonPushTimeout.TON{ time_type := Time }(PT := #pushTimeout, ET => )
+        END_RUNG
+        RUNG wire#wEnT
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 22)
+        END_RUNG wire#wCyl
+        RUNG wire#wEnT
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 31)
+        END_RUNG wire#wCyl
+        RUNG wire#wEnT
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 32)
+        END_RUNG wire#wCyl
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #clearCount )
+            wire#wClr
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0, OUT1 => #statCountA)
+        END_RUNG
+        RUNG wire#wClr
+            Move{ Card := 1; DisableENO := TRUE }(IN := 0, OUT1 => #statCountB)
+        END_RUNG
+        RUNG wire#powerrail
+            Add{ Card := 2; SrcType := Int; DisableENO := TRUE }(IN1 := #statCountA, IN2 := #statCountB, OUT => #tempTotal)
+        END_RUNG
+        RUNG wire#powerrail
+            Gt{ SrcType := Int }(IN1 := #batchTarget, IN2 := 0)
+            Ge{ SrcType := Int }(IN1 := #tempTotal, IN2 := #batchTarget)
+            Coil( #batchFull )
+        END_RUNG
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #eStopNC )
+            I_Contact( #statFault )
+            wire#wSafe
+            Contact( #conveyorOverloadNC )
+            wire#wConvS
+            Contact( #autoMode )
+            I_Contact( #pauseCmd )
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 10)
+            wire#wConv
+            Coil( #conveyorRun )
+        END_RUNG
+        RUNG wire#wConvS
+            Contact( #autoMode )
+            I_Contact( #pauseCmd )
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 20)
+        END_RUNG wire#wConv
+        RUNG wire#wConvS
+            Contact( #autoMode )
+            I_Contact( #pauseCmd )
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 30)
+        END_RUNG wire#wConv
+        RUNG wire#wConvS
+            I_Contact( #autoMode )
+            Contact( #manConveyor )
+        END_RUNG wire#wConv
+        RUNG wire#wSafe
+            Contact( #airPressureOk )
+            wire#wAir
+            Contact( #autoMode )
+            I_Contact( #pauseCmd )
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 21)
+            wire#wPa
+            Coil( #pushACmd )
+        END_RUNG
+        RUNG wire#wAir
+            I_Contact( #autoMode )
+            Contact( #manPushA )
+        END_RUNG wire#wPa
+        RUNG wire#wAir
+            Contact( #autoMode )
+            I_Contact( #pauseCmd )
+            Eq{ SrcType := Int }(IN1 := #statStep, IN2 := 31)
+            wire#wPb
+            Coil( #pushBCmd )
+        END_RUNG
+        RUNG wire#wAir
+            I_Contact( #autoMode )
+            Contact( #manPushB )
+        END_RUNG wire#wPb
+    END_NETWORK
+    { S7_Language := "LAD" }
+    NETWORK
+        RUNG wire#powerrail
+            Contact( #autoMode )
+            I_Contact( #statFault )
+            Gt{ SrcType := Int }(IN1 := #statStep, IN2 := 0)
+            wire#wAct
+            I_Contact( #pauseCmd )
+            Coil( #running )
+        END_RUNG
+        RUNG wire#wAct
+            Contact( #pauseCmd )
+            Coil( #paused )
+        END_RUNG
+        RUNG wire#powerrail
+            Contact( #statFault )
+            Coil( #faultActive )
+        END_RUNG
+        RUNG wire#powerrail
+            Move{ Card := 1; DisableENO := TRUE }(IN := #statFaultCode, OUT1 => #faultCode)
+        END_RUNG
+        RUNG wire#powerrail
+            Move{ Card := 1; DisableENO := TRUE }(IN := #statStep, OUT1 => #stepNo)
+        END_RUNG
+        RUNG wire#powerrail
+            Move{ Card := 1; DisableENO := TRUE }(IN := #statCountA, OUT1 => #countA)
+        END_RUNG
+        RUNG wire#powerrail
+            Move{ Card := 1; DisableENO := TRUE }(IN := #statCountB, OUT1 => #countB)
+        END_RUNG
+    END_NETWORK
+END_FUNCTION_BLOCK

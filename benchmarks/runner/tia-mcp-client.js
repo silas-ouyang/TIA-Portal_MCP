@@ -186,12 +186,13 @@ class McpStdioClient {
       return Promise.reject(new Error(`${this.name} is not running`));
     }
     const id = this.seq++;
+    const label = method === 'tools/call' && params && params.name ? `tools/call(${params.name})` : method;
     return new Promise((res, rej) => {
       const timer = setTimeout(() => {
         this.pending.delete(id);
-        rej(new Error(`${this.name} timeout (${timeoutMs}ms) on ${method}`));
+        rej(new Error(`${this.name} timeout (${timeoutMs}ms) on ${label}`));
       }, timeoutMs);
-      this.pending.set(id, { res, rej, timer, method });
+      this.pending.set(id, { res, rej, timer, method: label });
       try {
         this.proc.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
       } catch (err) {

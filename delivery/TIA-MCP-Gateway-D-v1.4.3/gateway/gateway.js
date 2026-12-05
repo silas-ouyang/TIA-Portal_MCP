@@ -76,6 +76,7 @@ const {
   renderLadBlock,
   validateLadSpec,
   validateS7dclSource,
+  renderLadAsciiPreview,
 } = require('./lib/blocks');
 const {
   createDiagHandler,
@@ -430,7 +431,11 @@ function buildTools(cfg = config, opts = {}) {
           on_compile_error: {
             type: 'string',
             enum: ['rollback', 'keep'],
-            description: 'B 侧 .scl 编译门发现目标块报错时的处置：rollback（默认自动回滚原块）或 keep（保留新块）',
+            description: 'B 侧事务写门（.scl 或带 transactional:true 的 .s7dcl/lad-spec）发现目标块编译报错时的处置：rollback（默认自动回滚原块）或 keep（保留新块）',
+          },
+          transactional: {
+            type: 'boolean',
+            description: 'B 侧 .s7dcl / lad-spec 是否开启与 .scl 同款的“删前 XML 备份 + CompileAndDiagnosePlc 编译门 + 失败自动回滚”事务模式（默认 false）',
           },
           confirm: { type: 'boolean', description: '必须显式 true 才真正写入' },
         },
@@ -551,13 +556,14 @@ function buildTools(cfg = config, opts = {}) {
         'impact（多文件调用图与变更影响半径分析）；' +
         'decode_xml（将 SimaticML LAD/FBD FlgNet XML 折叠解码为带 UId 溯源的可读伪 SCL）；' +
         'cpu_select（S7-1200/1500 CPU 离线选型与 MLFB TypeIdentifier）；' +
-        'validate_spec（工程 JSON 规格校验与 G5 F-Safety 安全门控）。',
+        'validate_spec（工程 JSON 规格校验与 G5 F-Safety 安全门控）；' +
+        'preview_lad（将 .s7dcl 或 lad-spec 离线渲染为可读 ASCII 梯形图预览）。',
       inputSchema: {
         type: 'object',
         properties: {
           action: {
             type: 'string',
-            enum: ['audit', 'db_layout', 'impact', 'decode_xml', 'cpu_select', 'validate_spec'],
+            enum: ['audit', 'db_layout', 'impact', 'decode_xml', 'cpu_select', 'validate_spec', 'preview_lad'],
             description: '分析动作',
           },
           content: { type: 'string', description: '源码/XML/Spec JSON 文本（audit / db_layout / decode_xml / validate_spec）' },
@@ -1262,6 +1268,7 @@ if (require.main === module) {
     renderLadBlock,
     validateLadSpec,
     validateS7dclSource,
+    renderLadAsciiPreview,
     probeLocalTia,
     resolveAutoVersion,
     routeCandidates,

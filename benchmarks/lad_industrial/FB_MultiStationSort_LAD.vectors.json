@@ -1,0 +1,975 @@
+{
+  "blockId": "IND02",
+  "blockName": "FB_MultiStationSort_LAD",
+  "initialState": {
+    "inputs": {
+      "autoMode": true,
+      "startCmd": false,
+      "stopCmd": false,
+      "pauseCmd": false,
+      "eStopNC": true,
+      "faultReset": false,
+      "airPressureOk": true,
+      "conveyorOverloadNC": true,
+      "entrySensor": false,
+      "heightHighSensor": false,
+      "stationASensor": false,
+      "stationBSensor": false,
+      "pushAExtLim": false,
+      "pushARetLim": true,
+      "pushBExtLim": false,
+      "pushBRetLim": true,
+      "pushTimeout": "T#500ms",
+      "batchTarget": 3,
+      "clearCount": false,
+      "manConveyor": false,
+      "manPushA": false,
+      "manPushB": false
+    }
+  },
+  "testCases": [
+    {
+      "caseId": "TC01_TYPE_A_HIGH_PART_CYCLE",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "conveyorRun": true,
+            "running": true
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": true,
+            "heightHighSensor": true,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20,
+            "conveyorRun": true
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": true,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 21,
+            "conveyorRun": false,
+            "pushACmd": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": true,
+            "pushARetLim": false,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 22,
+            "pushACmd": false
+          }
+        },
+        {
+          "step": 5,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "countA": 1,
+            "countB": 0,
+            "batchFull": false
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC02_TYPE_B_LOW_PART_AND_BATCH_FULL",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 1,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": true,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 1,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30,
+            "conveyorRun": true
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": true,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 1,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 31,
+            "conveyorRun": false,
+            "pushBCmd": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": true,
+            "pushBRetLim": false,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 1,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 32,
+            "pushBCmd": false
+          }
+        },
+        {
+          "step": 5,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 1,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 0,
+            "countB": 1,
+            "batchFull": true,
+            "running": false
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC03_PAUSE_RESUME_NO_EDGE_SWALLOW",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": true,
+            "heightHighSensor": true,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": true,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 21,
+            "pushACmd": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": true,
+            "pushARetLim": false,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 22
+          }
+        },
+        {
+          "step": 5,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": true,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 22,
+            "paused": true,
+            "countA": 0
+          }
+        },
+        {
+          "step": 6,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "paused": false,
+            "countA": 1
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC04_DUAL_LIMIT_CONFLICT_FAULT",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": true,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 4,
+            "conveyorRun": false,
+            "pushACmd": false
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": false,
+            "faultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC05_CYLINDER_JAM_TIMEOUT_FAULT",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": true,
+            "heightHighSensor": true,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": true,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 21,
+            "pushACmd": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "600ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": false,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 5,
+            "pushACmd": false,
+            "stepNo": 0
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC06_AIR_PRESSURE_AND_OVERLOAD_FAULT",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "conveyorRun": true
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": false,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 2,
+            "conveyorRun": false,
+            "stepNo": 0
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": false,
+            "faultCode": 0
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": false,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": false,
+            "manPushA": false,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 3
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC07_MANUAL_MODE_AND_ESTOP",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": false,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": true,
+            "manPushA": true,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "conveyorRun": true,
+            "pushACmd": true,
+            "pushBCmd": false
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": false,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": false,
+            "faultReset": false,
+            "airPressureOk": true,
+            "conveyorOverloadNC": true,
+            "entrySensor": false,
+            "heightHighSensor": false,
+            "stationASensor": false,
+            "stationBSensor": false,
+            "pushAExtLim": false,
+            "pushARetLim": true,
+            "pushBExtLim": false,
+            "pushBRetLim": true,
+            "pushTimeout": "T#500ms",
+            "batchTarget": 3,
+            "clearCount": false,
+            "manConveyor": true,
+            "manPushA": true,
+            "manPushB": false
+          },
+          "expectedOutputs": {
+            "conveyorRun": false,
+            "pushACmd": false,
+            "faultActive": true,
+            "faultCode": 1
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -1208,7 +1208,7 @@ function makeGatewayClient(tag, extraEnv) {
       const mockB = {
         name: 'b',
         ready: true,
-        hasTool: () => true,
+        hasTool: (t) => t === 'ImportFromDocuments',
         callTool: async (t, a) => {
           called.push({ t, a });
           return { content: [{ type: 'text', text: '{"ok":true}' }] };
@@ -2060,6 +2060,173 @@ function makeGatewayClient(tag, extraEnv) {
       await roCGw.close();
 
       return 'ip allowlist, F-Safety guard, d_analyze read-only & C access-mode verified';
+    });
+
+    await runTest('lad_builder V20/V21 方言、全工业原语、并行输出分支、保护块守卫、事务回滚与 preview_lad', async () => {
+      // 1) V20 方言：块头 S7_Language、行内模板、PBox、开分支 wire#w1、定时器/计数器空输出、算术/模拟量、初值/常量、标题降级告警
+      const v20Out = g.renderLadBlock(
+        {
+          name: 'FB_V20_Industrial',
+          kind: 'FB',
+          title: '工业测试块',
+          interface: {
+            input: { startCmd: 'Bool', rawAi: 'Int', preset: { type: 'Time', default: 'T#2s' } },
+            output: { runOut: 'Bool', pressure: 'Real', sumOut: 'Int' },
+            static: {
+              statStep: { type: 'Int', default: '0' },
+              edgeR: 'Bool',
+              latchM: 'Bool',
+              tmr1: 'TONR_TIME',
+              ctr1: 'CTU_INT',
+            },
+            constant: { RAW_MAX: { type: 'Int', value: '27648' } },
+          },
+          networks: [
+            {
+              title: '分支输出',
+              rungs: [
+                { steps: [{ contact: '#startCmd' }, { wire: 'w1' }, { p_trig: '#edgeR' }, { set_coil: '#runOut' }] },
+                { start: 'w1', end: null, steps: [{ reset_coil: '#latchM' }] },
+              ],
+            },
+            {
+              rungs: [
+                { steps: [{ contact: '#startCmd' }, { tonr: { instance: '#tmr1', r: '#startCmd', pt: '#preset' } }, { coil: '#runOut' }] },
+                { steps: [{ contact: '#startCmd' }, { ctu: { instance: '#ctr1', r: '#startCmd', pv: 'Int#10' } }] },
+                { steps: [{ contact: '#startCmd' }, { sr: { operand: '#latchM', r1: '#startCmd' } }] },
+                { steps: [{ compare: { operator: '>=', left: '#statStep', right: '10', data_type: 'Int' } }, { not: true }, { coil: '#runOut' }] },
+                { steps: [{ add: { data_type: 'Int', in1: '#rawAi', in2: '1', out: '#sumOut' } }] },
+                { steps: [{ norm_x: { src_type: 'Int', dest_type: 'Real', min: '0', value: '#rawAi', max: '#RAW_MAX', out: '#pressure' } }] },
+                { steps: [{ scale_x: { src_type: 'Real', dest_type: 'Real', min: '0.0', value: '#pressure', max: '10.0', out: '#pressure' } }] },
+              ],
+            },
+          ],
+        },
+        { dialect: 'v20' }
+      );
+      assert(v20Out.s7dcl.includes('S7_Language := "LAD"'));
+      assert(!v20Out.s7dcl.includes('S7_PreferredLanguage'));
+      assert(v20Out.s7dcl.includes('PBox( #edgeR )'));
+      assert(v20Out.s7dcl.includes('RUNG wire#w1'));
+      assert(v20Out.s7dcl.includes('ET => '));
+      assert(v20Out.s7dcl.includes('CV => '));
+      assert(v20Out.s7dcl.includes('Ge{ SrcType := Int }'));
+      assert(v20Out.s7dcl.includes('Normalize{ SrcType := Int; DestType := Real; DisableENO := TRUE }'));
+      assert(v20Out.s7dcl.includes('Scale_X{ SrcType := Real; DestType := Real; DisableENO := TRUE }'));
+      assert(v20Out.s7dcl.includes('VAR CONSTANT'));
+      assert(v20Out.s7dcl.includes('statStep : Int := 0;'));
+      assert.strictEqual(v20Out.resContent, '<root />');
+      assert(Array.isArray(v20Out.warnings) && v20Out.warnings.some((w) => w.includes('<root />')));
+      assert.strictEqual(g.validateS7dclSource(v20Out.s7dcl, { dialect: 'v20' }).ok, true);
+
+      // 2) V21 方言：S7_PreferredLanguage + YAML .s7res (zh-CN + en-US) + 混合 SCL 网络 + P_Trig + GT_Contact
+      const v21Out = g.renderLadBlock(
+        {
+          name: 'FB_V21_Mixed',
+          kind: 'FB',
+          title: { zh: '混编块', en: 'Mixed Block' },
+          interface: { input: { a: 'Int' }, output: { b: 'Int', ok: 'Bool' }, static: { e: 'Bool' } },
+          networks: [
+            { title: '网络1', rungs: [{ steps: [{ p_trig: '#e' }, { compare: { operator: '>', left: '#a', right: '0', data_type: 'Int' } }, { coil: '#ok' }] }] },
+            { language: 'SCL', code: '#b := #a + 1;' },
+          ],
+        },
+        { dialect: 'v21' }
+      );
+      assert(v21Out.s7dcl.includes('S7_PreferredLanguage := "LAD"'));
+      assert(v21Out.s7dcl.includes('P_Trig( #e )'));
+      assert(v21Out.s7dcl.includes('GT_Contact('));
+      assert(v21Out.s7dcl.includes('{ S7_Language := "SCL" }'));
+      assert(v21Out.resContent.includes('MultiLingualTexts:') && v21Out.resContent.includes('en-US:') && v21Out.resContent.includes('zh-CN:'));
+      assert.strictEqual(g.validateS7dclSource(v21Out.s7dcl, { dialect: 'v21', resContent: v21Out.resContent }).ok, true);
+
+      // 3) 安全/崩溃拦截：en 保留字、V20 混合 SCL、Norm_X 崩溃、MLC 缺失、Temp 边沿位 & 双线圈警告
+      assert.throws(() => g.renderLadBlock({ name: 'FB_En', kind: 'FB', interface: { input: { en: 'Bool' } }, networks: [{ rungs: [{ steps: [{ contact: '#en' }] }] }] }), /EN\/ENO/);
+      assert.throws(() => g.renderLadBlock({ name: 'FB_Mix20', kind: 'FB', networks: [{ language: 'SCL', code: 'x := 1;' }] }, { dialect: 'v20' }), /V20/);
+      const badNorm = g.validateS7dclSource('{ S7_Language := "LAD" }\nFUNCTION "F" : Void\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#powerrail\nNorm_X(MIN:=0,VALUE:=1,MAX:=10,OUT=>#o)\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION');
+      assert.strictEqual(badNorm.ok, false);
+      const badMlc = g.validateS7dclSource('{ S7_BlockTitle := "MLC_MISSING"; S7_Language := "LAD" }\nFUNCTION "F" : Void\nEND_FUNCTION', { resContent: '<root />' });
+      assert.strictEqual(badMlc.ok, false);
+      const warnS7 = g.validateS7dclSource('{ S7_Language := "LAD" }\nFUNCTION_BLOCK "F"\nVAR_TEMP edgeT : Bool; END_VAR\nVAR_OUTPUT q : Bool; END_VAR\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#powerrail\nContact(#q)\nPBox(#edgeT)\nS_Coil(#q)\nEND_RUNG\nRUNG wire#powerrail\nCoil(#q)\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION_BLOCK', { dialect: 'v20' });
+      assert.strictEqual(warnS7.ok, true);
+      assert(warnS7.warnings.some((w) => w.includes('VAR_TEMP')));
+      assert(warnS7.warnings.some((w) => w.includes('Coil')));
+
+      // 4) lad-spec 保护块守卫 + transactional 编译失败自动 XML 回滚
+      const rtTx = path.join(workDir, 'lad-tx-rt');
+      const txCalls = [];
+      let simFailCompile = true;
+      const mockBTx = {
+        name: 'b',
+        ready: true,
+        hasTool: () => true,
+        callTool: async (t, a) => {
+          txCalls.push({ t, a });
+          if (t === 'GetBlocksWithHierarchy') {
+            return { content: [{ type: 'text', text: JSON.stringify({ root: { blocks: [{ name: 'FB_Prot', isConsistent: true, isKnowHowProtected: true }, { name: 'FB_Tx', isConsistent: true }], groups: [] } }) }] };
+          }
+          if (t === 'GetBlockInfo') {
+            if (a.blockPath === 'FB_Prot') return { content: [{ type: 'text', text: JSON.stringify({ isConsistent: true, isKnowHowProtected: true }) }] };
+            return { content: [{ type: 'text', text: JSON.stringify({ isConsistent: true, typeName: 'FB' }) }] };
+          }
+          if (t === 'ExportBlock') {
+            fs.mkdirSync(a.exportPath, { recursive: true });
+            fs.writeFileSync(path.join(a.exportPath, 'FB_Tx.xml'), '\uFEFF<?xml version="1.0"?><Document><SW.Blocks.FB /></Document>', 'utf8');
+            return { content: [{ type: 'text', text: 'exported' }] };
+          }
+          if (t === 'CompileAndDiagnosePlc') {
+            if (simFailCompile) {
+              return { content: [{ type: 'text', text: JSON.stringify({ state: 'Error', errorCount: 1, errors: [{ path: 'FB_Tx', description: 'compile err' }] }) }] };
+            }
+            return { content: [{ type: 'text', text: JSON.stringify({ state: 'Success', errorCount: 0, errors: [] }) }] };
+          }
+          return { content: [{ type: 'text', text: '{"ok":true}' }] };
+        },
+      };
+      const bhTx = createBlockHandlers({
+        getActive: () => 'b',
+        upstreams: new Map([['b', mockBTx]]),
+        ensureUpstream: async () => mockBTx,
+        callAnyTool: (u, t, a) => u.callTool(t, a),
+        ensureLockOwnership: () => {},
+        audit: () => {},
+        INBOX_DIR: path.join(rtTx, 'inbox'),
+        OUTBOX_DIR: path.join(rtTx, 'outbox'),
+        RUNTIME_DIR: rtTx,
+      });
+      const protRes = parseRes(await bhTx.handleWriteBlock({ block: 'FB_Prot', format: 'lad-spec', content: JSON.stringify({ kind: 'FB', networks: [{ rungs: [{ steps: [{ contact: '"A"' }, { coil: '"B"' }] }] }] }) }));
+      assert.strictEqual(protRes.reason, 'know_how_protected');
+
+      const txFail = parseRes(await bhTx.handleWriteBlock({ block: 'FB_Tx', format: 'lad-spec', transactional: true, confirm: true, content: JSON.stringify({ kind: 'FB', networks: [{ rungs: [{ steps: [{ contact: '"A"' }, { coil: '"B"' }] }] }] }) }));
+      assert.strictEqual(txFail.executed, false);
+      assert.strictEqual(txFail.rollback.state, 'restored');
+      assert(txCalls.some((c) => c.t === 'ImportBlock'));
+
+      // 5) d_analyze(preview_lad) 与 audit(.s7dcl)
+      const prevRes = parseRes(await g.handleAnalyze({ action: 'preview_lad', content: v20Out.s7dcl }));
+      assert.strictEqual(prevRes.ok, true);
+      assert(prevRes.ascii.includes('FB "FB_V20_Industrial"') && prevRes.ascii.includes('[ #startCmd ]'));
+      const audRes = parseRes(await g.handleAnalyze({ action: 'audit', format: 's7dcl', content: '{ S7_Language := "LAD" }\nFUNCTION_BLOCK "F"\nVAR_TEMP edgeT : Bool; END_VAR\n{ S7_Language := "LAD" }\nNETWORK\nRUNG wire#powerrail\nPBox(#edgeT)\nEND_RUNG\nEND_NETWORK\nEND_FUNCTION_BLOCK' }));
+      assert.strictEqual(audRes.qualityPassed, false);
+      assert(audRes.findings.some((f) => f.rule === 'lad-edge-on-temp'));
+
+      // 6) checkSclCompileDiagnostics 对 TIA 无块名子路径（Path="Network 9" / "Interface"）fail-closed，同时保留外块隔离
+      const net9Diag = g.checkSclCompileDiagnostics(
+        { State: 'Error', ErrorCount: 1, Errors: [{ Path: 'Network 9', Description: 'Missing FC' }] },
+        'FB_Target',
+        ''
+      );
+      assert.strictEqual(net9Diag.hasTargetErrors, true);
+      assert.strictEqual(net9Diag.foreignErrors.length, 0);
+      const otherDiag = g.checkSclCompileDiagnostics(
+        { State: 'Error', ErrorCount: 1, Errors: [{ Path: '工位B/OtherFB', Description: 'Missing tag' }] },
+        'FB_Target',
+        ''
+      );
+      assert.strictEqual(otherDiag.hasTargetErrors, false);
+      assert.strictEqual(otherDiag.foreignErrors.length, 1);
+
+      return 'lad_builder V20/V21, protections, rollback & preview_lad verified';
     });
   } finally {
     for (const fn of cleanupHooks) {

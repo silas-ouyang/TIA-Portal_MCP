@@ -1,0 +1,1142 @@
+{
+  "blockId": "IND01",
+  "blockName": "FB_LiquidMixer_LAD",
+  "initialState": {
+    "inputs": {
+      "autoMode": true,
+      "startCmd": false,
+      "stopCmd": false,
+      "pauseCmd": false,
+      "eStopNC": true,
+      "faultReset": false,
+      "mixerOverloadNC": true,
+      "levelLow": false,
+      "levelMed": false,
+      "levelHigh": false,
+      "tempActual": 25,
+      "tempSetpoint": 60,
+      "tempHighLimit": 85,
+      "mixTime": "T#400ms",
+      "drainDelay": "T#200ms",
+      "fillTimeout": "T#800ms",
+      "batchTarget": 2,
+      "clearCount": false,
+      "manValveA": false,
+      "manValveB": false,
+      "manDrain": false,
+      "manMixer": false
+    }
+  },
+  "testCases": [
+    {
+      "caseId": "TC01_FULL_AUTO_BATCH_SEQUENCE",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 0,
+            "running": false,
+            "valveA": false,
+            "faultActive": false
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "running": true,
+            "valveA": true,
+            "valveB": false
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20,
+            "valveA": false,
+            "valveB": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30,
+            "valveB": false,
+            "mixerMotor": true,
+            "heaterOn": true
+          }
+        },
+        {
+          "step": 5,
+          "scanCycleOrDuration": "500ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 65,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 40,
+            "mixerMotor": false,
+            "heaterOn": false,
+            "drainValve": true
+          }
+        },
+        {
+          "step": 6,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 45,
+            "drainValve": true,
+            "batchCount": 1,
+            "batchFull": false
+          }
+        },
+        {
+          "step": 7,
+          "scanCycleOrDuration": "260ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "valveA": true,
+            "batchCount": 1
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC02_BREAKPOINT_PAUSE_RESUME_TONR",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30,
+            "mixerMotor": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "220ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30,
+            "mixerMotor": true
+          }
+        },
+        {
+          "step": 5,
+          "scanCycleOrDuration": "250ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": true,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30,
+            "paused": true,
+            "running": false,
+            "mixerMotor": false,
+            "heaterOn": false
+          }
+        },
+        {
+          "step": 6,
+          "scanCycleOrDuration": "260ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 40,
+            "paused": false,
+            "drainValve": true
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC03_CYCLE_END_STOP_REQUEST",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": true,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "valveA": true
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30
+          }
+        },
+        {
+          "step": 5,
+          "scanCycleOrDuration": "500ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 40
+          }
+        },
+        {
+          "step": 6,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 45,
+            "batchCount": 1
+          }
+        },
+        {
+          "step": 7,
+          "scanCycleOrDuration": "260ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 0,
+            "running": false,
+            "drainValve": false
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC04_ESTOP_AND_OVERLOAD_RESET",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "valveA": true
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": false,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 0,
+            "faultActive": true,
+            "faultCode": 1,
+            "valveA": false
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "faultActive": false,
+            "faultCode": 0,
+            "stepNo": 0
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": false,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 2,
+            "mixerMotor": false
+          }
+        },
+        {
+          "step": 5,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": true,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "faultActive": false,
+            "faultCode": 0
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC05_DRY_HEAT_AND_OVERTEMP_INTERLOCK",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 20
+          }
+        },
+        {
+          "step": 3,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 30,
+            "heaterOn": false,
+            "mixerMotor": true
+          }
+        },
+        {
+          "step": 4,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": true,
+            "levelMed": true,
+            "levelHigh": true,
+            "tempActual": 88,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 3,
+            "heaterOn": false,
+            "mixerMotor": false,
+            "stepNo": 0
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC06_FILL_TIMEOUT_FAULT",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": true,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "stepNo": 10,
+            "valveA": true
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "900ms",
+          "inputs": {
+            "autoMode": true,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": false,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "faultActive": true,
+            "faultCode": 4,
+            "valveA": false,
+            "stepNo": 0
+          }
+        }
+      ]
+    },
+    {
+      "caseId": "TC07_MANUAL_MODE_OVERFLOW_INTERLOCK",
+      "steps": [
+        {
+          "step": 1,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": false,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": false,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": true,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": true
+          },
+          "expectedOutputs": {
+            "valveA": true,
+            "mixerMotor": true,
+            "heaterOn": false
+          }
+        },
+        {
+          "step": 2,
+          "scanCycleOrDuration": "1 scan cycle",
+          "inputs": {
+            "autoMode": false,
+            "startCmd": false,
+            "stopCmd": false,
+            "pauseCmd": false,
+            "eStopNC": true,
+            "faultReset": false,
+            "mixerOverloadNC": true,
+            "levelLow": false,
+            "levelMed": false,
+            "levelHigh": true,
+            "tempActual": 25,
+            "tempSetpoint": 60,
+            "tempHighLimit": 85,
+            "mixTime": "T#400ms",
+            "drainDelay": "T#200ms",
+            "fillTimeout": "T#800ms",
+            "batchTarget": 2,
+            "clearCount": false,
+            "manValveA": true,
+            "manValveB": false,
+            "manDrain": false,
+            "manMixer": false
+          },
+          "expectedOutputs": {
+            "valveA": false
+          }
+        }
+      ]
+    }
+  ]
+}

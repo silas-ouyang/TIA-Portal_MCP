@@ -74,12 +74,19 @@ V20 工程在网关 D 上**默认路由到 B**，所以不能把 A 的策略当�
 | 只有 V20 Update 4 以下，或要回灌原样导出的 XML 备份 | `ImportBlock` / `import_program_blocks`（XML） |
 | 复杂算法 | SCL（含中文必须带 BOM） |
 
-**`.s7dcl` 的四条硬约束**（全部来自 B 源码，违反任一条都会失败或静默出错）：
+**`.s7dcl` 的四条硬约束**（全部来自 B 源码与真机 V20 实测，违反任一条都会失败或静默出错）：
 
-1. **`S7_NetworkTitle` / `S7_BlockTitle` 绝对不能直接内联中文**——会导致**静默导入 0 个块**（不报错，但什么都没进去）。标题里的中文必须放进 `.s7res` 的 `MLC_*` 引用。`[B: McpGuides.cs:57]`
-2. **含多语言词条的 `.s7res` 是 YAML 格式，不是 XML**（`MultiLingualTexts:` 列表）。每个多语言条目必须包含 `en-US` 词条，否则 B 的 `S7ResScanner.GetMissingEnUsIds` 会报 `missingEnUsIds` 警告；仅当块没有任何多语言词条时，V20 导出的空占位 `.s7res` 才是 8 字符 `<root />`。`[B: McpServer.Documents.cs:250,535 / S7ResScanner.cs]`
-3. **每个 NETWORK 前面必须紧跟一行 pragma**：`{ S7_Language := "LAD" }`（或 `"SCL"`），漏掉必报语法错误。`[B: McpGuides.cs:108]`
-4. SCL 正文里的 `//` 中文注释**可以**内联，不受第 1 条限制。
+1. **V20 vs V21 块头与 `.s7res` 分水岭（重要实测）**：
+   - **TIA V20 块头必须写 `S7_Language := "LAD";`**（写 `S7_PreferredLanguage := "LAD"` 会报 `Import failed. Block Language is not defined`）；V21 才用 `S7_PreferredLanguage`。
+   - **TIA V20 `.s7res` 仅支持空占位 `<root />`**——实测 V20 导入 YAML `MultiLingualTexts:` 会报 `The resource file contains corrupted data or format might be invalid`（V21 才用 YAML `.s7res`）。同时 V20 `.s7dcl` 正文不支持 `//` 注释及混合 `{ S7_Language := "SCL" }` 网络。如需中文网络标题/注释且目标是 V20，请用 SimaticML XML；网关 `d_write_block(format:'lad-spec')` 在 V20 下会自动降级标题为 `<root />` 并给出提示。
+2. **`S7_NetworkTitle` / `S7_BlockTitle` 绝对不能直接内联中文**——会导致**静默导入 0 个块**（不报错，但什么都没进去）。V21 下标题中文必须放进 `.s7res` 的 `MLC_*` 引用。`[B: McpGuides.cs:57]`
+3. **每个 NETWORK 前面必须紧跟一行 pragma**：`{ S7_Language := "LAD" }`（或 V21 下的 `"SCL"`），漏掉必报语法错误。`[B: McpGuides.cs:108]`
+4. **V20 真机验证通过的 `.s7dcl` LAD 指令名与模板语法**（与 V21 差异极大）：
+   - 边沿：`PBox( #mem )` / `NBox( #mem )`（V20 不认 `P_Trig`/`N_Trig`）。
+   - 行内模板：V20 必须写在指令名后花括号里（如 `Add{ Card := 2; SrcType := Int; DisableENO := TRUE }( IN1 := ..., IN2 := ..., OUT => ... )`、`Move{ Card := 1; DisableENO := TRUE }( IN := ..., OUT1 => ... )`、`Gt{ SrcType := Int }( IN1 := ..., IN2 := ... )`、`#t.TON{ time_type := Time }( PT := ..., ET =>  )`）。
+   - 模拟量定标：**必须用 `Normalize`（严禁用 `Norm_X`，实测 V20 导入 `Norm_X` 会直接让 TIA Portal 崩溃！）** 配合 `Scale_X`、`Convert`、`Sub`/`Mul`/`Div`、`SR( operand := #m, R1 := #r )`、`RS( operand := #m, S1 := #s )`。
+   - 保留字禁区：接口变量名严禁取 `en` / `eno`（与使能端保留字冲突，编译报 `Tag #en not defined`）。
+   - **并联与分支输出**：支持闭合 OR 支路（`RUNG wire#powerrail ... END_RUNG wire#w1`）及**开分支多输出**（`RUNG wire#w1 ... END_RUNG`）。
 
 **关键约束**：`.s7dcl` 里只要有 `MLC_*` 引用（标题、中文注释都会产生），同一目录下必须同时有
 UTF-8 带 BOM 的 `<块名>.s7res`，否则 `ImportFromDocuments` 必败。网关 D 的 `d_write_block`

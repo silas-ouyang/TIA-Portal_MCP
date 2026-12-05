@@ -152,6 +152,7 @@ function parseArgs(argv) {
     else if (a === '--report' && argv[i + 1]) opts.reportPath = path.resolve(argv[++i]);
     else if (a === '--json-report' && argv[i + 1]) opts.jsonReportPath = path.resolve(argv[++i]);
     else if (a === '--timeout-ms' && argv[i + 1]) opts.timeoutMs = Number(argv[++i]);
+    else if (a === '--tia-exe' && argv[i + 1]) opts.tiaExe = path.resolve(argv[++i]);
     else if (a === '--help' || a === '-h') opts.help = true;
     else throw new Error(`Unknown CLI argument: ${a}`);
   }
@@ -421,8 +422,13 @@ async function readTestSummary({ plcsim, tia, ip, dbNumber, readMode, watchTable
 async function setupIsolatedTiaProject(tia, projectDir, projectName, opts) {
   assertSafeTempPath(projectDir);
   fs.mkdirSync(projectDir, { recursive: true });
+  const stageLog = (msg) => {
+    if (!opts.json) process.stderr.write(`[setup ${new Date().toISOString().slice(11, 19)}] ${msg}\n`);
+  };
 
-  await tia.callTool('CreateProject', { directoryPath: projectDir, projectName, closeForeignProject: false, supportSimulation: true }, 90000);
+  stageLog(`CreateProject ${projectName}...`);
+  await tia.callTool('CreateProject', { directoryPath: projectDir, projectName, closeForeignProject: false, supportSimulation: true }, 180000);
+  stageLog(`AddDeviceWithFallback ${opts.plcName}...`);
   const addDev = await tia.callTool(
     'AddDeviceWithFallback',
     {
@@ -431,7 +437,7 @@ async function setupIsolatedTiaProject(tia, projectDir, projectName, opts) {
       deviceName: opts.plcName,
       family: 'S7-1500',
     },
-    90000
+    180000
   );
   if (addDev && (addDev.ok === false || addDev.Ok === false)) {
     throw new Error(`AddDeviceWithFallback failed: ${addDev.error || addDev.Error || addDev.message || addDev.Message}`);
@@ -499,7 +505,7 @@ async function setupIsolatedTiaProject(tia, projectDir, projectName, opts) {
     throw new Error(`EnsureSubnet failed: ${ensureSub.message || ensureSub.Message} (${ensureMeta.error || ''})`);
   }
 
-  const compileHw = await tia.callTool('CompileHardware', { devicePath: opts.plcName }, 120000);
+  const compileHw = await tia.callTool('CompileHardware', { devicePath: opts.plcName }, 240000);
   const hwData = compileHw && (compileHw.data || compileHw.Data);
   const hwErrCount = hwData ? Number(hwData.errorCount || 0) : 0;
   if ((compileHw && (compileHw.ok === false || compileHw.Ok === false)) || hwErrCount > 0) {
@@ -1122,7 +1128,7 @@ async function main() {
     await tia.close(3000);
     tia = createTiaClient();
     await tia.start(30000);
-    await tia.callTool('ConnectIsolated', {}, 120000);
+    await tia.callTool('ConnectIsolated', {}, 240000);
     projSeq++;
     const pDir = path.join(projectBaseDir, `proj_${projSeq}`);
     sharedSetup = await setupIsolatedTiaProject(tia, pDir, `PlcSimE2E_${projSeq}`, opts);
@@ -1136,7 +1142,8 @@ async function main() {
     previousNetworkMode = (simStatus && simStatus.data && simStatus.data.networkMode) || 'Softbus';
 
     // Connect isolated headless TIA instance (never touches existing GUI windows or D:\TIA_Projects)
-    await tia.callTool('ConnectIsolated', {}, 120000);
+    if (!opts.json) process.stderr.write(`[e2e ${new Date().toISOString().slice(11, 19)}] ConnectIsolated...\n`);
+    await tia.callTool('ConnectIsolated', {}, 240000);
 
     // Setup initial temp project
     const firstProjDir = path.join(projectBaseDir, `proj_${projSeq}`);
