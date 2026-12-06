@@ -755,6 +755,16 @@ async function main() {
         }, 90000);
         record(`VerifyHarness(${vf.blockName})`, wrV && wrV.executed === true, 'imported');
       }
+      if (bp.verifyHarness.simInputMapScl) {
+        const wrSimMap = await gwCall(gw, 'd_write_block', {
+          block: 'FC_IO_InputMap',
+          format: 'scl',
+          plc: plcName,
+          content: bp.verifyHarness.simInputMapScl,
+          confirm: true,
+        }, 90000);
+        record('VerifyHarness(FC_IO_InputMap_Sim)', wrSimMap && wrSimMap.executed === true, 'temp sim bypass enabled');
+      }
 
       const simCmp = await gwCall(gw, 'd_compile', { plc: plcName }, 120000);
       const simErr = Number(simCmp.errorCount ?? simCmp.ErrorCount ?? -1);
@@ -872,7 +882,18 @@ async function main() {
 
       await plcsim.callTool('plcsim_stop', { name: opts.instanceName, timeout: 20000 }, 30000).catch(() => {});
 
-      // Clean up temporary verification harness blocks so saved project is pure production code
+      // Clean up temporary verification harness blocks and restore pure production FC_IO_InputMap
+      const prodInputMapFc = bp.stationFcs.find((f) => f.name === 'FC_IO_InputMap');
+      if (prodInputMapFc) {
+        const wrProdMap = await gwCall(gw, 'd_write_block', {
+          block: 'FC_IO_InputMap',
+          format: 'scl',
+          plc: plcName,
+          content: prodInputMapFc.scl,
+          confirm: true,
+        }, 90000);
+        record('RestoreProduction(FC_IO_InputMap)', wrProdMap && wrProdMap.executed === true, 'bSimMode bypass removed');
+      }
       for (const name of ['OB_StationVerify', 'DB_StationVerify', 'FB_StationVerify', 'DB_TestSummary']) {
         await bCall(gw, 'DeletePlcBlock', { softwarePath: plcName, blockPath: name, dryRun: false }, 20000);
       }

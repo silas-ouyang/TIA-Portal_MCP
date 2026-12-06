@@ -243,7 +243,6 @@ function buildDbStationHmiScl(equipment) {
 function buildDbStationCtrlScl(equipment) {
   const vars = [
     '      bScanAlwaysOn : Bool := TRUE;',
-    '      bSimMode : Bool := FALSE;',
     '      bSafetyEnable : Bool := FALSE;',
     '      bWaitReset : Bool := FALSE;',
     '      bEStopDiscrepancy : Bool := FALSE;',
@@ -334,7 +333,8 @@ function buildDbHmiAlarmsScl(equipment) {
   ].join('\r\n');
 }
 
-function buildFcIoInputMapScl(equipment) {
+function buildFcIoInputMapScl(equipment, opts = {}) {
+  const allowSimBypass = Boolean(opts && opts.allowSimBypass);
   const body = [
     'FUNCTION "FC_IO_InputMap" : Void',
     "{ S7_Optimized_Access := 'TRUE' }",
@@ -343,8 +343,12 @@ function buildFcIoInputMapScl(equipment) {
     '      i_bEnable : Bool;',
     '   END_VAR',
     'BEGIN',
-    '    // 非仿真模式下将 PLC 物理输入点表映像采集至 DB_StationIO；仿真模式下保留测试/HMI 注入信号',
-    '    IF #i_bEnable AND (NOT "DB_StationCtrl".bSimMode) THEN',
+    allowSimBypass
+      ? '    // 仅 PLCSIM 验证阶段使用的仿真输入映像开关（验证完后由正式生产版覆盖移除）'
+      : '    // 生产安全版：无条件将 PLC 物理输入点表映像采集至 DB_StationIO（无仿真旁路开关）',
+    allowSimBypass
+      ? '    IF #i_bEnable AND (NOT "DB_StationVerify".bSimMode) THEN'
+      : '    IF #i_bEnable THEN',
   ];
 
   const assignBool = (field, tag, fallback) => {
@@ -1332,7 +1336,7 @@ function generateStationVerifyHarness(blueprint) {
     .join(' AND ') || 'TRUE';
 
   const initNormalInputs = [
-    '        "DB_StationCtrl".bSimMode := TRUE;',
+    '        #bSimMode := TRUE;',
     '        "DB_StationIO".di_EStopCh1 := TRUE;',
     '        "DB_StationIO".di_EStopCh2 := TRUE;',
     '        "DB_StationIO".di_SafetyGateOk := TRUE;',
@@ -1400,6 +1404,7 @@ function generateStationVerifyHarness(blueprint) {
     '      statResetOld : Bool := FALSE;',
     '      statSeenMotorRun : Bool := FALSE;',
     '      statSeenCylExt : Bool := FALSE;',
+    '      bSimMode : Bool := FALSE;',
     '   END_VAR',
     '   VAR_TEMP',
     '      tempResetEdge : Bool;',
@@ -1841,6 +1846,7 @@ function generateStationVerifyHarness(blueprint) {
       { name: '03_DB_StationVerify.scl', blockName: 'DB_StationVerify', content: dbVerify },
       { name: '04_OB_StationVerify.scl', blockName: 'OB_StationVerify', content: obVerify },
     ],
+    simInputMapScl: buildFcIoInputMapScl(equipment, { allowSimBypass: true }),
     totalCases: 7,
   };
 }

@@ -2385,6 +2385,8 @@ function makeGatewayClient(tag, extraEnv) {
             ['急停通道2_NC', 'I0.1', 'Bool', 'DI', 'ESTOP', '常闭', '缺省%应自动补齐并给warning'],
             ['M1_正转接触器', '%Q0.0', 'Bool', 'DO', 'M01', 'NO', '电机1正转'],
             ['M1_热继过载_NC', '%I0.2', 'Bool', 'DI', 'M01', 'NC', '电机1热继常闭'],
+            ['CYL1_缩回限位', '%IX0.3', 'Bool', 'DI', 'CYL01', 'NO', 'IEC位地址测试'],
+            ['上料输送阻挡气缸伸出阀', '%QX0.2', 'Bool', 'DO', 'CYL01', 'NO', '复合名称气缸优先'],
             ['AI1_压力', '%IW64', 'Int', 'AI', 'AI01', '', '0..27648'],
           ],
         },
@@ -2396,7 +2398,16 @@ function makeGatewayClient(tag, extraEnv) {
       assert.strictEqual(okCheck.errorCount, 0);
       assert.strictEqual(okCheck.warningCount, 1); // I0.1 missing % normalized with warning
       assert.deepStrictEqual(okCheck.skippedSheets, ['说明封面']);
-      assert.strictEqual(okCheck.summary.total, 5);
+      assert.strictEqual(okCheck.summary.total, 7);
+      assert.strictEqual(okCheck.summary.cylinderCount, 1);
+      assert.strictEqual(okCheck.summary.motorCount, 1);
+      const parsedOk = xlsxIo.parseAndValidateIo({ file_path: testXlsx });
+      const cylRet = parsedOk.entries.find((e) => e.tagName === 'CYL1_缩回限位');
+      const cylExt = parsedOk.entries.find((e) => e.tagName === '上料输送阻挡气缸伸出阀');
+      assert.strictEqual(cylRet.normalizedAddress, '%I0.3');
+      assert.strictEqual(cylRet.role, 'cyl_ret_lim');
+      assert.strictEqual(cylExt.normalizedAddress, '%Q0.2');
+      assert.strictEqual(cylExt.role, 'cyl_ext_cmd');
 
       // 2) Pre-flight fail-closed traps
       const dirtyRows = [
@@ -2485,6 +2496,12 @@ function makeGatewayClient(tag, extraEnv) {
         const lintRes = lintSclSource('\uFEFF' + sclObj.scl, { label: sclObj.name });
         assert.strictEqual(lintRes.errors.length, 0, `${sclObj.name} lint errors: ${lintRes.errors.join('; ')}`);
       }
+      const prodCtrlDb = bp.globalDbs.find((d) => d.name === 'DB_StationCtrl');
+      const prodInputMap = bp.stationFcs.find((f) => f.name === 'FC_IO_InputMap');
+      assert(prodCtrlDb && !prodCtrlDb.scl.includes('bSimMode'), 'production DB_StationCtrl must not expose bSimMode bypass');
+      assert(prodInputMap && !prodInputMap.scl.includes('bSimMode'), 'production FC_IO_InputMap must not contain bSimMode bypass');
+      assert(bp.verifyHarness.simInputMapScl && bp.verifyHarness.simInputMapScl.includes('"DB_StationVerify".bSimMode'));
+      assert.strictEqual(lintSclSource('\uFEFF' + bp.verifyHarness.simInputMapScl, { label: 'FC_IO_InputMap_Sim' }).errors.length, 0);
       for (const vf of bp.verifyHarness.files) {
         const lintRes = lintSclSource('\uFEFF' + vf.content, { label: vf.name });
         assert.strictEqual(lintRes.errors.length, 0, `${vf.name} lint errors: ${lintRes.errors.join('; ')}`);

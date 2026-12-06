@@ -566,13 +566,14 @@ function inferRoleFromRow(entry) {
   if (/正转反馈|正转接触器反馈|fbk.?fwd/.test(text) && (io === 'DI' || area === 'I')) return 'motor_fbk_fwd';
   if (/反转反馈|反转接触器反馈|fbk.?rev/.test(text) && (io === 'DI' || area === 'I')) return 'motor_fbk_rev';
   if (/接触器反馈|运行反馈|fbk/.test(text) && (io === 'DI' || area === 'I')) return 'motor_fbk_fwd';
-  if (/反转|rev/.test(text) && (io === 'DO' || area === 'Q')) return 'motor_rev_cmd';
-  if (/正转|电机|水泵|输送|主轴|风机|motor|pump|conveyor|fwd/.test(text) && (io === 'DO' || area === 'Q')) return 'motor_fwd_cmd';
 
   if (/伸出限位|伸出到位|前限|ext.?lim|extended/.test(text) && (io === 'DI' || area === 'I')) return 'cyl_ext_lim';
   if (/缩回限位|缩回到位|后限|ret.?lim|retracted/.test(text) && (io === 'DI' || area === 'I')) return 'cyl_ret_lim';
   if (/缩回阀|缩回|退回|retract/.test(text) && (io === 'DO' || area === 'Q')) return 'cyl_ret_cmd';
   if (/伸出阀|气缸|推杆|夹紧|电磁阀|extend|cyl|valve/.test(text) && (io === 'DO' || area === 'Q')) return 'cyl_ext_cmd';
+
+  if (/反转|rev/.test(text) && (io === 'DO' || area === 'Q')) return 'motor_rev_cmd';
+  if (/正转|电机|水泵|输送|主轴|风机|motor|pump|conveyor|fwd/.test(text) && (io === 'DO' || area === 'Q')) return 'motor_fwd_cmd';
 
   if (io === 'AI' || (area === 'I' && /^(?:int|word|dint|real)$/i.test(entry.dataType || ''))) return 'analog_in';
   if (io === 'AO' || (area === 'Q' && /^(?:int|word|dint|real)$/i.test(entry.dataType || ''))) return 'analog_out';
@@ -623,7 +624,7 @@ function parsePlcAddress(rawAddr) {
   const hadPercent = trimmed.startsWith('%');
   const body = hadPercent ? trimmed.slice(1) : trimmed;
 
-  const bitM = body.match(/^([IQM])(\d+)\.(\d+)$/);
+  const bitM = body.match(/^([IQM])X?(\d+)\.(\d+)$/);
   if (bitM) {
     const area = bitM[1];
     const byteOffset = Number(bitM[2]);
