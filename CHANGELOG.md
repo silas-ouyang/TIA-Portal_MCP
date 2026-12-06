@@ -1,6 +1,6 @@
 # 更新记录 / Changelog
 
-记录 **TIA-MCP-Gateway (`TIA-Protal_MCP`)** 各里程碑版本的主要改动与实测情况。
+记录 **TIA-MCP-Gateway (`TIA-Portal_MCP`)** 各里程碑版本的主要改动与实测情况。
 说明：为了保持现有 AI 客户端 MCP 路径和 Windows Openness 授权有效，交付目录与压缩包名称仍保持为 `delivery/TIA-MCP-Gateway-D-v1.4.3/`（`TIA-MCP-Gateway-D-v1.4.3.zip`）。
 
 ---

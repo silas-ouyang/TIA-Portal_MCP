@@ -1,6 +1,6 @@
 # Third-Party Notices & Upstream Attribution
 
-This project (`TIA-Protal_MCP` / `TIA-MCP-Gateway`) integrates or adapts design patterns, rulebooks, and offline engineering capabilities from the following open-source repositories. All bundled runtime binaries and adapted skills preserve their original licenses.
+This project (`TIA-Portal_MCP` / `TIA-MCP-Gateway`) integrates or adapts design patterns, rulebooks, and offline engineering capabilities from the following open-source repositories. All bundled runtime binaries and adapted skills preserve their original licenses.
 
 ## 1. Bundled & Supported Upstreams
 
