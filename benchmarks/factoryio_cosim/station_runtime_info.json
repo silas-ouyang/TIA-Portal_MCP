@@ -1,0 +1,66 @@
+{
+  "ok": true,
+  "timestamp": "2026-12-06T04:14:41.689Z",
+  "scene": "Sorting by Height (Basic)",
+  "stationName": "FIO_SortingByHeight_Station",
+  "projectDir": "D:\\TIA_MCP\\benchmarks\\factoryio_cosim\\tia_project_out",
+  "projectFile": "D:\\TIA_MCP\\benchmarks\\factoryio_cosim\\tia_project_out\\FIO_SortingByHeight_Station\\FIO_SortingByHeight_Station.ap20",
+  "plcName": "PLC_1",
+  "plcIp": "192.168.250.10",
+  "subnetMask": "255.255.255.0",
+  "instanceName": "factoryio",
+  "cpuMlfb": "6ES7 513-1AM03-0AB0",
+  "cpuVersion": "V3.1",
+  "hardwareModules": [
+    {
+      "name": "SM_DI32_1",
+      "orderNumber": "6ES7 521-1BL00-0AB0",
+      "version": "V2.1",
+      "deviceItemPath": "PLC_1/SM_DI32_1/SM_DI32_1",
+      "ioType": "Input",
+      "startAddress": 0
+    },
+    {
+      "name": "SM_DQ32_1",
+      "orderNumber": "6ES7 522-1BL10-0AA0",
+      "version": "V1.0",
+      "deviceItemPath": "PLC_1/SM_DQ32_1/SM_DQ32_1",
+      "ioType": "Output",
+      "startAddress": 0
+    },
+    {
+      "name": "SM_AQ4_1",
+      "orderNumber": "6ES7 532-5HD00-0AB0",
+      "version": "V1.0",
+      "deviceItemPath": "PLC_1/SM_AQ4_1/SM_AQ4_1",
+      "ioType": "Output",
+      "startAddress": 30
+    }
+  ],
+  "ladRoundTrips": [
+    {
+      "block": "FB_FIO_Interlock_LAD",
+      "networks": 4
+    },
+    {
+      "block": "Main",
+      "networks": 6
+    }
+  ],
+  "productionCompile": {
+    "errors": 0,
+    "warnings": 0
+  },
+  "finalCompile": {
+    "errors": 0,
+    "warnings": 0
+  },
+  "finishOk": true,
+  "telemetryDbNumber": 2,
+  "downloadOk": true,
+  "heartbeatCheck": {
+    "hb1": 989,
+    "hb2": 1641,
+    "cpuStatus": 8
+  }
+}

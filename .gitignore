@@ -19,3 +19,7 @@ Desktop.ini
 .vs/
 .idea/
 .mcp-trash/
+
+# Factory I/O co-sim generated binary build/storage artifacts
+benchmarks/factoryio_cosim/tia_project_out/
+benchmarks/factoryio_cosim/plcsim_storage_factoryio*/
