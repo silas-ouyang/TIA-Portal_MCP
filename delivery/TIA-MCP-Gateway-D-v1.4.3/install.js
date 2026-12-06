@@ -1157,7 +1157,7 @@ function main() {
 
   const modeTag = opts.dryRun ? '（预演模式）' : opts.configsOnly ? '（仅生成配置模板）' : '';
   log('==========================================');
-  log('  TIA MCP 网关 D  v1.5.0  安装' + modeTag);
+  log('  TIA MCP 网关 D  v1.6.0  安装' + modeTag);
   log('  安装目录: ' + ROOT);
   log('==========================================\n');
 

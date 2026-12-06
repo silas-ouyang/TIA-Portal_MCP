@@ -23,3 +23,8 @@ Desktop.ini
 # Factory I/O co-sim generated binary build/storage artifacts
 benchmarks/factoryio_cosim/tia_project_out/
 benchmarks/factoryio_cosim/plcsim_storage_factoryio*/
+
+# Raw per-frame telemetry logs (keep compact summary reports instead)
+benchmarks/logs/*_raw_trace.json
+benchmarks/logs/*_frames.json
+

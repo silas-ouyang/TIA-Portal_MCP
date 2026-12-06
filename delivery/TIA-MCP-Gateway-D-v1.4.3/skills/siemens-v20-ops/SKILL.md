@@ -550,7 +550,7 @@ Openness 对 CPU「防护与安全」页面仅暴露有限动态属性（不得�
    - 不要把 `string[]` 直接赋给 `Trigger.Tags`，会导致 HMI 编译报 `"The configured tag is invalid"`（应按官方对象/脚本触发模式绑定）。
    - `HmiTouchArea` 在运行时只触发 `GestureDetected` 事件而非标准点击事件，交互点按区优先使用近透明矩形/标准按钮方案。
    - 走网关 D 建 Unified 画面时，优先通过 `d_call` 调用上游 B 内置的 59 个 HMI 工具（如 `ApplyUnifiedHmiScreenDesignJson`、`EnsureUnifiedHmiScreenItem`、`EnsureUnifiedHmiDiscreteAlarm`、`CompileAndDiagnoseHmi`），勿手搓未验证 XML。
-7. **Gateway D v1.5.0 离线分析与安全护栏（无需连 TIA）**：
+8. **Gateway D v1.6.0 离线分析与安全护栏（无需连 TIA）**：
    - 非优化标准访问 DB 偏移计算：先导出 DB 及关联 UDT，调用 `d_analyze(action: "db_layout")` 生成 `DBn.DBX/DBB/DBW/DBD` 偏移表（优化访问 DB 会 fail-closed 拒绝）。
    - SimaticML LAD/FBD XML 可读化：调用 `d_analyze(action: "decode_xml")` 折叠成带 `UId` 溯源的伪 SCL（已覆盖 `CTU`/`CTD`/`CTUD`、`TON`/`TONR`、算术/比较/定标、`Sr`/`Rs` 及 FB/FC `<Call>` 实参绑定）；任何 `unfoldedParts` 必须回查原 XML。
    - 存量老项目离线红队体检：对导出的整目录块调用 `d_analyze(action: "redteam_audit", dir: "...")`，一次性聚合双线圈、孤立块、标准访问 DB、Know-How 保护块、跨块读写（含 XML `Coil`/`Move`/`Call` 输出写追踪）与中文体检摘要。

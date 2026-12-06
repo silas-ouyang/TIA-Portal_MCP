@@ -1324,9 +1324,20 @@ function decodeAccessNode(accessXml) {
   return '<expr>';
 }
 
+function formatNetworkHeader(unitIdx, netTitle) {
+  const num = unitIdx + 1;
+  const trimmed = String(netTitle || '').trim();
+  if (!trimmed) return `// Network ${num}`;
+  if (/^Network\s+\d+(?:\s*[:：\-]|\s*$)/i.test(trimmed)) {
+    return `// ${trimmed}`;
+  }
+  return `// Network ${num}: ${trimmed}`;
+}
+
 function decodeFlgNetUnit(unitXml, unitIdx) {
   const netTitle = extractMultilingualTextValue(unitXml, 'Title') || `Network ${unitIdx + 1}`;
   const netComment = extractMultilingualTextValue(unitXml, 'Comment');
+  const netHeader = formatNetworkHeader(unitIdx, netTitle);
 
   const sclM = unitXml.match(/<StructuredText\b[\s\S]*?<\/StructuredText>/i);
   if (sclM) {
@@ -1338,7 +1349,7 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
       title: netTitle,
       ...(netComment ? { comment: netComment } : {}),
       kind: 'SCL',
-      pseudoScl: `// Network ${unitIdx + 1}: ${netTitle}\n${tokens.trim() || '(StructuredText)'}`,
+      pseudoScl: `${netHeader}\n${tokens.trim() || '(StructuredText)'}`,
       unfoldedParts: [],
       symbolsRead: [],
       symbolsWritten: [],
@@ -1353,7 +1364,7 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
       title: netTitle,
       ...(netComment ? { comment: netComment } : {}),
       kind: 'empty',
-      pseudoScl: `// Network ${unitIdx + 1}: ${netTitle} (empty)`,
+      pseudoScl: `${netHeader} (empty)`,
       unfoldedParts: [],
       symbolsRead: [],
       symbolsWritten: [],
@@ -1456,6 +1467,7 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
   let wm;
   while ((wm = wireRe.exec(wiresInner)) !== null) {
     const wInner = wm[2];
+    if (/<OpenCon\b/i.test(wInner)) continue;
     const hasPowerrail = /<Powerrail\s*\/>/i.test(wInner);
     const idents = [...wInner.matchAll(/<IdentCon\b([^>]*)/gi)].map((x) => parseXmlAttrs(x[1]));
     const nameCons = [...wInner.matchAll(/<NameCon\b([^>]*)/gi)].map((x) => parseXmlAttrs(x[1]));
@@ -1571,12 +1583,29 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     return sym;
   };
 
+  const renderBoolLink = (l) => {
+    if (l.isAccess) {
+      const sym = accessesByUid.get(l.uid) || `#uid_${l.uid}`;
+      symbolsRead.add(sym);
+      return sym;
+    }
+    return foldBoolExpr(l.uid, l.pin, new Set());
+  };
+
   const resolveEnable = (part, ...pinNames) => {
     if (hasPr(part, ...pinNames)) return null;
     const links = getPinLinks(part, ...pinNames);
     if (links.length === 0) return null;
-    if (links.length === 1) return foldBoolExpr(links[0].uid, links[0].pin, new Set());
-    return `(${links.map((l) => foldBoolExpr(l.uid, l.pin, new Set())).join(' OR ')})`;
+    if (links.length === 1) return renderBoolLink(links[0]);
+    return `(${links.map(renderBoolLink).join(' OR ')})`;
+  };
+
+  const resolveBoolPin = (part, ...pinNames) => {
+    if (hasPr(part, ...pinNames)) return 'TRUE';
+    const links = getPinLinks(part, ...pinNames);
+    if (links.length === 0) return null;
+    if (links.length === 1) return renderBoolLink(links[0]);
+    return `(${links.map(renderBoolLink).join(' OR ')})`;
   };
 
   const resolveDataOperand = (part, ...pinNames) => {
@@ -1598,14 +1627,15 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     const op = part.name.toUpperCase();
     const inst = part.instance || `${op}_UId${part.uid}`;
     if (part.instance) symbolsWritten.add(part.instance);
-    const inCond = resolveEnable(part, 'in') || 'TRUE';
-    const pt = resolveDataOperand(part, 'pt');
+    const inCond = resolveBoolPin(part, 'in') || 'FALSE';
     const args = [`IN := ${inCond}`];
     if (op === 'TONR') {
-      const rstCond = resolveEnable(part, 'r') || (getPinLinks(part, 'r').length ? resolveDataOperand(part, 'r') : 'FALSE');
-      args.push(`R := ${rstCond}`);
+      const rstCond = resolveBoolPin(part, 'r');
+      if (rstCond) args.push(`R := ${rstCond}`);
     }
-    args.push(`PT := ${pt}`);
+    if (getPinLinks(part, 'pt').length) {
+      args.push(`PT := ${resolveDataOperand(part, 'pt')}`);
+    }
     const etOut = resolveOutAccess(part, 'et');
     if (etOut) args.push(`ET => ${etOut}`);
     const tType = part.templates.get('time_type');
@@ -1621,23 +1651,27 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     const inst = part.instance || `${op}_UId${part.uid}`;
     if (part.instance) symbolsWritten.add(part.instance);
     const args = [];
-    if (op === 'CTU' || op === 'CTUD') {
-      args.push(`CU := ${resolveEnable(part, 'cu') || 'FALSE'}`);
+    if (op === 'CTU') {
+      args.push(`CU := ${resolveBoolPin(part, 'cu') || 'FALSE'}`);
+      const rCond = resolveBoolPin(part, 'r');
+      if (rCond) args.push(`R := ${rCond}`);
+    } else if (op === 'CTD') {
+      args.push(`CD := ${resolveBoolPin(part, 'cd') || 'FALSE'}`);
+      const ldCond = resolveBoolPin(part, 'ld');
+      if (ldCond) args.push(`LD := ${ldCond}`);
+    } else if (op === 'CTUD') {
+      const cuCond = resolveBoolPin(part, 'cu');
+      if (cuCond) args.push(`CU := ${cuCond}`);
+      const cdCond = resolveBoolPin(part, 'cd');
+      if (cdCond) args.push(`CD := ${cdCond}`);
+      const rCond = resolveBoolPin(part, 'r');
+      if (rCond) args.push(`R := ${rCond}`);
+      const ldCond = resolveBoolPin(part, 'ld');
+      if (ldCond) args.push(`LD := ${ldCond}`);
     }
-    if (op === 'CTD' || op === 'CTUD') {
-      args.push(`CD := ${resolveEnable(part, 'cd') || 'FALSE'}`);
+    if (getPinLinks(part, 'pv').length) {
+      args.push(`PV := ${resolveDataOperand(part, 'pv')}`);
     }
-    if (op === 'CTU' || op === 'CTUD') {
-      const rLinks = getPinLinks(part, 'r');
-      const rCond = rLinks.length ? (rLinks[0].isAccess ? resolveDataOperand(part, 'r') : resolveEnable(part, 'r')) : 'FALSE';
-      args.push(`R := ${rCond}`);
-    }
-    if (op === 'CTD' || op === 'CTUD') {
-      const ldLinks = getPinLinks(part, 'ld');
-      const ldCond = ldLinks.length ? (ldLinks[0].isAccess ? resolveDataOperand(part, 'ld') : resolveEnable(part, 'ld')) : 'FALSE';
-      args.push(`LD := ${ldCond}`);
-    }
-    args.push(`PV := ${resolveDataOperand(part, 'pv')}`);
     const cvOut = resolveOutAccess(part, 'cv');
     if (cvOut) args.push(`CV => ${cvOut}`);
     if (op === 'CTUD') {
@@ -1661,12 +1695,18 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
       for (const prm of part.parameters) {
         if (!prm.name) continue;
         if (prm.section === 'input') {
-          const val = resolveDataOperand(part, prm.name);
-          callArgs.push(`${prm.name} := ${val}`);
+          if (hasPr(part, prm.name)) {
+            callArgs.push(`${prm.name} := TRUE`);
+          } else if (getPinLinks(part, prm.name).length > 0) {
+            const val = resolveDataOperand(part, prm.name);
+            callArgs.push(`${prm.name} := ${val}`);
+          }
         } else if (prm.section === 'inout') {
-          const val = resolveDataOperand(part, prm.name);
-          symbolsWritten.add(val);
-          callArgs.push(`${prm.name} := ${val}`);
+          if (getPinLinks(part, prm.name).length > 0) {
+            const val = resolveDataOperand(part, prm.name);
+            symbolsWritten.add(val);
+            callArgs.push(`${prm.name} := ${val}`);
+          }
         } else if (prm.section === 'output') {
           const outSym = resolveOutAccess(part, prm.name);
           if (outSym) callArgs.push(`${prm.name} => ${outSym}`);
@@ -1920,14 +1960,12 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     emittedUids.add(part.uid);
     if (target !== '?') symbolsWritten.add(target);
     if (opUpper === 'SR') {
-      const sCond = resolveEnable(part, 's') || 'FALSE';
-      const r1Links = getPinLinks(part, 'r1');
-      const r1Cond = r1Links.length ? (r1Links[0].isAccess ? resolveDataOperand(part, 'r1') : resolveEnable(part, 'r1')) : 'FALSE';
+      const sCond = resolveBoolPin(part, 's') || 'FALSE';
+      const r1Cond = resolveBoolPin(part, 'r1') || 'FALSE';
       statements.push(`IF ${sCond} THEN ${target} := TRUE; END_IF; IF ${r1Cond} THEN ${target} := FALSE; END_IF; (* SR UId=${part.uid} *)`);
     } else {
-      const rCond = resolveEnable(part, 'r') || 'FALSE';
-      const s1Links = getPinLinks(part, 's1');
-      const s1Cond = s1Links.length ? (s1Links[0].isAccess ? resolveDataOperand(part, 's1') : resolveEnable(part, 's1')) : 'FALSE';
+      const rCond = resolveBoolPin(part, 'r') || 'FALSE';
+      const s1Cond = resolveBoolPin(part, 's1') || 'FALSE';
       statements.push(`IF ${rCond} THEN ${target} := FALSE; END_IF; IF ${s1Cond} THEN ${target} := TRUE; END_IF; (* RS UId=${part.uid} *)`);
     }
     coilWrites.push({ target, kind: opUpper, uid: part.uid, network: unitIdx + 1 });
@@ -1991,7 +2029,7 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     }
   }
 
-  const lines = [`// Network ${unitIdx + 1}: ${netTitle}`];
+  const lines = [netHeader];
   if (netComment) lines.push(`// ${netComment}`);
   if (statements.length) lines.push(...statements);
   if (unfoldedParts.length) {

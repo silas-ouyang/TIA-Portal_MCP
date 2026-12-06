@@ -17,7 +17,7 @@ const path = require('path');
 const { attachUserAction } = require('./user_actions');
 
 const PROTOCOL = '2025-06-18';
-const VERSION = '1.5.0';
+const VERSION = '1.6.0';
 const GATEWAY_DIR = path.resolve(__dirname, '..');
 const CONFIG_PATH = process.env.D_GATEWAY_CONFIG || path.join(GATEWAY_DIR, 'd.config.json');
 const config = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));

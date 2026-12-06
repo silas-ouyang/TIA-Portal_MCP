@@ -3,7 +3,7 @@ name: tia-portal-ops
 description: 本机四套 TIA Portal MCP（A=v1.4.1 47工具LAD优先 / B=v2.7.11 238工具全量 / C=Czarnak v4.5.0+ 21工具批量+内容哈希 / W=asckye v4.1.2+ V14SP1-V21工作台）与内置离线套件 d_analyze 的统一操作规则、选型决策、工具映射与冲突裁决。任何涉及博途、TIA Portal、S7-1200/1500、WinCC、PLC 程序读写编译下载或离线审计的任务，先按本规则选工具、再按铁律执行；查官方文档可配合旁挂的 siemens-docs-mcp。
 ---
 
-# TIA Portal MCP 统一操作规则（网关 D v1.5.0）
+# TIA Portal MCP 统一操作规则（网关 D v1.6.0）
 
 多套上游 MCP 设计哲学不同，本文件是**唯一裁决层**：
 先按 §2 选服务器，再守 §3 铁律，工具名查 §7，冲突查 §8。

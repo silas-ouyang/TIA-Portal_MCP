@@ -2919,6 +2919,107 @@ function makeGatewayClient(tag, extraEnv) {
       return 'decode_xml verified TON/CTU/CTUD/PBox/Normalize/Scale_X/Add/Convert/Ge+pre/Sr/FC Call (0 unfoldedParts)';
     });
 
+    await runTest('analyzer.js decode_xml: 省略未连线可选引脚(:= ?)与消除 Network N 重复标题前缀', async () => {
+      const analyzerMod = require('./lib/analyzer');
+      const polishXml = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<Document>',
+        '  <SW.Blocks.FB ID="0">',
+        '    <AttributeList><Name>FB_DecodePolish</Name><ProgrammingLanguage>LAD</ProgrammingLanguage><MemoryLayout>Optimized</MemoryLayout></AttributeList>',
+        '    <ObjectList>',
+        '      <SW.Blocks.CompileUnit ID="1" CompositionName="CompileUnits">',
+        '        <AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4">',
+        '          <Parts>',
+        '            <Access Scope="LocalVariable" UId="10"><Symbol><Component Name="enCmd"/></Symbol></Access>',
+        '            <Access Scope="LocalVariable" UId="11"><Symbol><Component Name="rstCmd"/></Symbol></Access>',
+        '            <Access Scope="LocalVariable" UId="12"><Symbol><Component Name="delayPt"/></Symbol></Access>',
+        '            <Access Scope="LocalVariable" UId="13"><Symbol><Component Name="tonrQ"/></Symbol></Access>',
+        '            <Access Scope="LocalVariable" UId="14"><Symbol><Component Name="tonrOptQ"/></Symbol></Access>',
+        '            <Part Name="TONR" Version="1.0" UId="20"><Instance Scope="LocalVariable" UId="21"><Component Name="tonrWired"/></Instance></Part>',
+        '            <Part Name="Coil" UId="22"/>',
+        '            <Part Name="TONR" Version="1.0" UId="23"><Instance Scope="LocalVariable" UId="24"><Component Name="tonrUnwired"/></Instance></Part>',
+        '            <Part Name="Coil" UId="25"/>',
+        '          </Parts>',
+        '          <Wires>',
+        '            <Wire UId="30"><IdentCon UId="10"/><NameCon UId="20" Name="IN"/></Wire>',
+        '            <Wire UId="31"><IdentCon UId="11"/><NameCon UId="20" Name="R"/></Wire>',
+        '            <Wire UId="32"><IdentCon UId="12"/><NameCon UId="20" Name="PT"/></Wire>',
+        '            <Wire UId="33"><NameCon UId="20" Name="Q"/><NameCon UId="22" Name="in"/></Wire>',
+        '            <Wire UId="34"><IdentCon UId="13"/><NameCon UId="22" Name="operand"/></Wire>',
+        '            <Wire UId="35"><IdentCon UId="10"/><NameCon UId="23" Name="IN"/></Wire>',
+        '            <Wire UId="36"><OpenCon UId="99"/><NameCon UId="23" Name="R"/></Wire>',
+        '            <Wire UId="37"><IdentCon UId="12"/><NameCon UId="23" Name="PT"/></Wire>',
+        '            <Wire UId="38"><NameCon UId="23" Name="Q"/><NameCon UId="25" Name="in"/></Wire>',
+        '            <Wire UId="39"><IdentCon UId="14"/><NameCon UId="25" Name="operand"/></Wire>',
+        '          </Wires>',
+        '        </FlgNet></NetworkSource></AttributeList>',
+        '        <ObjectList><MultilingualText ID="2" CompositionName="Title"><ObjectList><MultilingualTextItem ID="3" CompositionName="Items"><AttributeList><Culture>zh-CN</Culture><Text>Network 1: 定时器 TON 与 TONR</Text></AttributeList></MultilingualTextItem></ObjectList></MultilingualText></ObjectList>',
+        '      </SW.Blocks.CompileUnit>',
+        '      <SW.Blocks.CompileUnit ID="4" CompositionName="CompileUnits">',
+        '        <AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4">',
+        '          <Parts>',
+        '            <Access Scope="LocalVariable" UId="40"><Symbol><Component Name="pulseIn"/></Symbol></Access>',
+        '            <Access Scope="LocalVariable" UId="41"><Symbol><Component Name="downCmd"/></Symbol></Access>',
+        '            <Access Scope="LiteralConstant" UId="42"><Constant><ConstantType>Int</ConstantType><ConstantValue>8</ConstantValue></Constant></Access>',
+        '            <Access Scope="LocalVariable" UId="43"><Symbol><Component Name="quWired"/></Symbol></Access>',
+        '            <Access Scope="LocalVariable" UId="44"><Symbol><Component Name="quUnwired"/></Symbol></Access>',
+        '            <Part Name="CTUD" Version="1.0" UId="50"><Instance Scope="LocalVariable" UId="51"><Component Name="ctudWired"/></Instance></Part>',
+        '            <Part Name="Coil" UId="52"/>',
+        '            <Part Name="CTUD" Version="1.0" UId="53"><Instance Scope="LocalVariable" UId="54"><Component Name="ctudUnwired"/></Instance></Part>',
+        '            <Part Name="Coil" UId="55"/>',
+        '          </Parts>',
+        '          <Wires>',
+        '            <Wire UId="60"><IdentCon UId="40"/><NameCon UId="50" Name="CU"/></Wire>',
+        '            <Wire UId="61"><IdentCon UId="41"/><NameCon UId="50" Name="CD"/></Wire>',
+        '            <Wire UId="62"><IdentCon UId="42"/><NameCon UId="50" Name="PV"/></Wire>',
+        '            <Wire UId="63"><NameCon UId="50" Name="QU"/><NameCon UId="52" Name="in"/></Wire>',
+        '            <Wire UId="64"><IdentCon UId="43"/><NameCon UId="52" Name="operand"/></Wire>',
+        '            <Wire UId="65"><IdentCon UId="40"/><NameCon UId="53" Name="CU"/></Wire>',
+        '            <Wire UId="66"><OpenCon UId="98"/><NameCon UId="53" Name="CD"/></Wire>',
+        '            <Wire UId="67"><IdentCon UId="42"/><NameCon UId="53" Name="PV"/></Wire>',
+        '            <Wire UId="68"><NameCon UId="53" Name="QU"/><NameCon UId="55" Name="in"/></Wire>',
+        '            <Wire UId="69"><IdentCon UId="44"/><NameCon UId="55" Name="operand"/></Wire>',
+        '          </Wires>',
+        '        </FlgNet></NetworkSource></AttributeList>',
+        '      </SW.Blocks.CompileUnit>',
+        '      <SW.Blocks.CompileUnit ID="5" CompositionName="CompileUnits">',
+        '        <AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4">',
+        '          <Parts>',
+        '            <Access Scope="LocalVariable" UId="70"><Symbol><Component Name="enCmd"/></Symbol></Access>',
+        '            <Access Scope="LocalVariable" UId="71"><Symbol><Component Name="outSum"/></Symbol></Access>',
+        '            <Call UId="72"><CallInfo Name="FC_OptionalCall" BlockType="FC"><Parameter Name="inReq" Section="Input" Type="Int"/><Parameter Name="inOpt" Section="Input" Type="Int"/><Parameter Name="outVal" Section="Output" Type="Int"/></CallInfo></Call>',
+        '          </Parts>',
+        '          <Wires>',
+        '            <Wire UId="80"><Powerrail/><NameCon UId="72" Name="en"/></Wire>',
+        '            <Wire UId="81"><IdentCon UId="70"/><NameCon UId="72" Name="inReq"/></Wire>',
+        '            <Wire UId="82"><NameCon UId="72" Name="outVal"/><IdentCon UId="71"/></Wire>',
+        '          </Wires>',
+        '        </FlgNet></NetworkSource></AttributeList>',
+        '        <ObjectList><MultilingualText ID="6" CompositionName="Title"><ObjectList><MultilingualTextItem ID="7" CompositionName="Items"><AttributeList><Culture>zh-CN</Culture><Text>模拟量定标与调用</Text></AttributeList></MultilingualTextItem></ObjectList></MultilingualText></ObjectList>',
+        '      </SW.Blocks.CompileUnit>',
+        '    </ObjectList>',
+        '  </SW.Blocks.FB>',
+        '</Document>',
+      ].join('\n');
+
+      const dec = analyzerMod.decodeSimaticMl({ content: polishXml });
+      assert.strictEqual(dec.ok, true);
+      assert.strictEqual(dec.unfoldedParts.length, 0, `Expected 0 unfoldedParts, got ${JSON.stringify(dec.unfoldedParts)}`);
+      assert(!dec.pseudoScl.includes(':= ?'), `Unexpected ":= ?" in decoded pseudoScl:\n${dec.pseudoScl}`);
+      assert(!dec.pseudoScl.includes('Network 1: Network 1'), `Duplicate Network 1 prefix:\n${dec.pseudoScl}`);
+      assert(!dec.pseudoScl.includes('Network 2: Network 2'), `Duplicate Network 2 prefix:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('// Network 1: 定时器 TON 与 TONR'), `Missing Network 1 header:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('// Network 2\n'), `Missing Network 2 fallback header:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('// Network 3: 模拟量定标与调用'), `Missing Network 3 header:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('#tonrWired(IN := #enCmd, R := #rstCmd, PT := #delayPt);'), `Expected wired TONR.R:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('#tonrUnwired(IN := #enCmd, PT := #delayPt);'), `Expected unwired TONR.R omitted:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('#ctudWired(CU := #pulseIn, CD := #downCmd, PV := 8);'), `Expected wired CTUD.CD:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('#ctudUnwired(CU := #pulseIn, PV := 8);'), `Expected unwired CTUD.CD omitted:\n${dec.pseudoScl}`);
+      assert(dec.pseudoScl.includes('"FC_OptionalCall"(inReq := #enCmd, outVal => #outSum);'), `Expected unwired optional Call input omitted:\n${dec.pseudoScl}`);
+
+      return 'decode_xml omitted unwired optional pins (no := ?) & deduplicated Network N headers';
+    });
+
     await runTest('analyzer.js redteam_audit & impact: 存量工程混合目录体检与 XML 写追踪', async () => {
       const analyzerMod = require('./lib/analyzer');
       const rtDir = path.join(workDir, 'legacy_redteam_proj');

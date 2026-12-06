@@ -1106,7 +1106,7 @@ async function handleMessage(msg) {
           capabilities: { tools: { listChanged: false }, prompts: { listChanged: false } },
           serverInfo: { name: 'tia-gateway-d', version: VERSION },
           instructions:
-            '这是 TIA Portal 统一网关 D v1.5.0，背后支持 A(v1.4.1) / B(v2.7.11) / C(Czarnak v4.5.0+) / W(asckye v4.1.2+) 四套 MCP，并内置完全离线的 d_analyze 套件。' +
+            '这是 TIA Portal 统一网关 D v1.6.0，背后支持 A(v1.4.1) / B(v2.7.11) / C(Czarnak v4.5.0+) / W(asckye v4.1.2+) 四套 MCP，并内置完全离线的 d_analyze 套件。' +
             '规则：先 d_status 看状态，再 d_connect 按版本自动路由（传工程路径会按 .ap20/.ap21 后缀推断版本）；' +
             '全量能力用 d_list_tools + d_call 透传，B/W 上不在 lite 档的工具会自动走 CallTool 转发。' +
             '离线静态审计、DB 偏移布局、影响面分析、SimaticML 解码、CPU 选型与 Spec 校验请用 d_analyze。' +

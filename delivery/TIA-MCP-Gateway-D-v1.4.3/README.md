@@ -1,8 +1,8 @@
-# TIA MCP 网关 D v1.5.0（目录名保持 `TIA-MCP-Gateway-D-v1.4.3` 以兼容现有宿主配置）
+# TIA MCP 网关 D v1.6.0（目录名保持 `TIA-MCP-Gateway-D-v1.4.3` 以兼容现有宿主配置）
 
-把多套西门子 TIA Portal 的 MCP 服务器收进**一个入口**，并内置完全离线的工程分析套件 `d_analyze`，让 AI（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / Codex / Gemini CLI / WorkBuddy / opencode / DeepSeek Harness）能安全审查、读写、编译与下载 PLC 程序。
+把多套西门子 TIA Portal 的 MCP 服务器收进**一个入口**，并内置完全离线的工程分析与整站综合套件 `d_analyze`，让 AI（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / Codex / Gemini CLI / WorkBuddy / opencode / DeepSeek Harness）能安全审查、读写、生成、编译与下载 PLC 程序。
 
-**这个包是完整的**：`1+11` 模块化网关 + 两套内置上游运行时（A + B V20/V21，另可插拔接入 C `v4.5.0+` 与 W `asckye v4.1.2+`）+ 八个 skill + 10 宿主全量配置安装器，解压即用。
+**这个包是完整的**：`1+13` 模块化网关 + 两套内置上游运行时（A + 已前移合入 PLCSIM V7.0 能力的正式版 B V20/V21，另可插拔接入 C `v4.5.0+` 与 W `asckye v4.1.2+`）+ 八个 skill + 10 宿主全量配置安装器，解压即用。
 
 支持 **TIA Portal V15–V21.1**（V15–V19 走上游 A 或可选 W；V20/V21 优先走内置 B `v2.7.11`，默认 `lite` 65 工具 + `CallTool` 透传全量 238 工具）。
 V20 和 V21 有几处实质差异（下载参数、HMI 连接方式），见 `快速开始.md` 的「V20 和 V21 的差异」。
@@ -16,9 +16,9 @@ V20 和 V21 有几处实质差异（下载参数、HMI 连接方式），见 `�
         │  stdio (MCP 协议：Tools + Prompts)
         ▼
    ┌──────────┐
-   │  网关 D  │  17 个 d_* 工具（只读模式 11 个）+ d_call + 6 个 MCP Prompts（1+11 零依赖模块）
+   │  网关 D  │  17 个 d_* 工具（只读模式 11 个）+ d_call + 6 个 MCP Prompts（1+13 零依赖模块）
    └────┬─────┘
-        ├── 内置离线分析套件  d_analyze (audit / db_layout / impact / decode_xml / cpu_select / validate_spec)
+        ├── 内置离线分析套件  d_analyze (audit / db_layout / impact / decode_xml / redteam_audit / cpu_select / validate_spec / preview_lad / validate_io_excel / plan_station)
         ├── 上游 A   HTTP 127.0.0.1:8000   47 个工具                     V15–V21.1
         ├── 上游 B   stdio 子进程           238 工具（v2.7.11, lite 65）  V20/V21
         ├── 上游 C   stdio（可选自装）      21 工具（Czarnak v4.5.0+）    V21
@@ -33,7 +33,7 @@ V20 和 V21 有几处实质差异（下载参数、HMI 连接方式），见 `�
 
 | 目录 | 内容 | 要不要动 |
 |---|---|---|
-| `gateway/` | `gateway.js` + `lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts,analyzer}.js` + Node 运行时 + `smoke-test.js` + `d.config.json` | 一般不改（可按需配 `adoptExternal`/`readOnly`/`presets`/`allowedOnlineTargets`） |
+| `gateway/` | `gateway.js` + `lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts,analyzer,xlsx_io,station_gen}.js` + Node 运行时 + `smoke-test.js` + `d.config.json` | 一般不改（可按需配 `adoptExternal`/`readOnly`/`presets`/`allowedOnlineTargets`） |
 | `upstreams/a/` | 上游 A（tia-portal-mcp v1.4.1，47 工具，V15–V21.1） | 不改 |
 | `upstreams/b/` | 上游 B（TIA_MCP_Delivery v2.7.11，238 工具 / lite 65，V20/V21，含 C# 源码） | 不改 |
 | `skills/` | 八个 AI 规则库（见下） | 安装时自动复制 |
@@ -72,7 +72,7 @@ V20 和 V21 有几处实质差异（下载参数、HMI 连接方式），见 `�
 2. **双击 `安装.bat`** —— 它会自动把 `skills/` 同步到 `~/.agents/skills/` 与已检测宿主的 skills 目录（含 Antigravity `~/.gemini/config/skills/`、WorkBuddy `~/.workbuddy-ai/skills/`、Claude Code `~/.claude/skills/`），**安全探测并幂等合并**本机已装的 10 类 AI 客户端配置（Antigravity / Gemini CLI / Claude Desktop / Claude Code / Cursor / VS Code / Codex / WorkBuddy / opencode / DeepSeek Harness）：
    - 防父目录误报，保留你原有的其他 MCP server 与 `env`；
    - 路径未变化跳过且不产生多余 `.bak-*` 备份；路径变化时先备份 `.bak-时间戳` 再原子写入；
-   - 在 `生成的配置/` 输出全部 10 份客户端模板与 `使用说明.txt`，并执行 14 项包完整性自检。
+   - 在 `生成的配置/` 输出全部 10 份客户端模板与 `使用说明.txt`，并执行 16 项包完整性自检。
    - 高级命令行选项：`gateway\runtime\node.exe install.js [--list] [--dry-run] [--configs-only] [--host <id[,id]>] [--update] [--out <dir>]`。
 
 装完重启你的 AI 客户端就能用。
@@ -118,7 +118,7 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 | `d_download` | 下载到 PLC（缺网卡/IP 参数直接报错，不猜；受 `allowedOnlineTargets` / `D_ALLOWED_ONLINE_TARGETS` IP 白名单约束；A 上 `target_interface` 填 PLC IP(V15–V20) 或接口名(V21，如 `PN/IE_1` / `1 X1`)，B 上固定映射 `targetIpAddress`、V20/V21 一律填 PLC IP；A 需 `allow_physical_plc:true` 才写真机；支持可选密码安全透传） |
 | `d_finish` | 收尾三连（转离线 → 编译 0 错 → 保存；遇 `pending_recovery.json` 默认阻断保存） |
 | `d_diag` | 统一诊断面板（`mode: all\|online\|plc_web\|audit`）：TIA 在线状态（已连接时）+ 可选 PLC Web API（`/api/jsonrpc`，需显式传 `plc_ip` 且受白名单约束，支持 `read_vars` / `browse_var` / `include_alarms`）+ 本地 `pending_recovery.json` 与 `runtime/d.log` 哈希链完整性（`chainIntegrity`）、审计尾部及 `usageSummary`；无需先 `d_connect` |
-| `d_analyze` | 完全离线只读分析套件（支持 `--read-only`，无需连 TIA）：`audit`（SCL/S7DCL/XML 静态安全与语义审计）、`db_layout`（标准 DB 绝对偏移表）、`impact`（调用图与影响半径）、`decode_xml`（SimaticML `FlgNet` 折叠伪 SCL + `UId` 溯源）、`cpu_select`（S7-1200/1500 选型）、`validate_spec`（Spec 校验 + G5 安全门控） |
+| `d_analyze` | 完全离线只读分析与整站综合套件（支持 `--read-only`，无需连 TIA）：`audit`（SCL/S7DCL/XML 静态安全与语义审计）、`db_layout`（标准 DB 绝对偏移表）、`impact`（调用图与 XML 写追踪）、`decode_xml`（SimaticML `FlgNet` 折叠伪 SCL + `UId` 溯源）、`redteam_audit`（存量工程目录红队体检与中文报告）、`cpu_select`（S7-1200/1500 选型）、`validate_spec`（Spec 校验 + G5 安全门控）、`preview_lad`（ASCII 梯形图预览）、`validate_io_excel`（`.xlsx`/`.csv` 点表与工艺步序预检）、`plan_station`（通用步序表驱动 V20 中文 LAD 整站生成） |
 
 ---
 
@@ -153,11 +153,23 @@ AI 会自动走 `d_connect` → `d_tree` → `d_write_block` → `d_compile` →
 
 ---
 
+## v1.6.0 真机实测战绩摘要
+
+| 验证维度 | 实测结论 |
+|---|---|
+| **基础黄金库 + LAD E2E** | 19/19 块（15 黄金 SCL + 4 LAD XML）`0E/0W`，PLCSIM Adv V7.0 **138/138** 用例 PASS |
+| **V20/V21 LAD 双栈 + 工业 LAD** | 正式版 B `v2.7.11`（C# 单测 **641/641**）闭环：3 个工业 LAD FB **24/24 用例 / 97/97 步** PASS，`0E/0W`，V20 中文网络标题回读 100% 一致 |
+| **Excel `.xlsx` 通用步序整站** | 48 点 `.xlsx` + Excel「工艺步序」页/JSON → 零 `bSimMode` 生产旁路整站生成：4 步模板 **7/7**、6 步新工艺 **9/9** PLCSIM PASS，`0E/0W` |
+| **Factory I/O 3D 物理联调** | TIA V20 × PLCSIM Adv V7.0 × `Sorting by Height`：**9/9** 实分拣（`%QW30=9`）+ 3 类故障注入（`0x8402`/`0x8401`/`0x8403`）184 帧遥测全通 |
+| **SimaticML XML 逆向解码与红队体检** | 真机 V20 导出块 `decode_xml` **`unfoldedParts = 0`**，配合 `redteam_audit` 一键输出中文工程体检报告 |
+
+---
+
 ## 版本与来源
 
-- 网关 D：v1.5.0，零第三方依赖 Node（`1+11` 模块化结构：`gateway.js` 薄入口 + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts,analyzer}.js`）
+- 网关 D：v1.6.0，零第三方依赖 Node（`1+13` 模块化结构：`gateway.js` 薄入口 + `gateway/lib/{utils,upstreams,lock,connect,blocks,diag,user_actions,lad_builder,safety,prompts,analyzer,xlsx_io,station_gen}.js`）
 - 上游 A：tia-portal-mcp v1.4.1（Python / PyInstaller）
-- 上游 B：TIA_MCP_Delivery v2.7.11（.NET Framework 4.8，MIT；含 `upstreams/b/tools` C# 源码参考）
+- 上游 B：TIA_MCP_Delivery v2.7.11（.NET Framework 4.8，MIT；含 `upstreams/b/tools` C# 源码与 PLCSIM V7.0 能力前移合入）
 - 上游 C / W（可选自装）：`Czarnak/tia-portal-mcp` v4.5.0+（MIT，仅 V21）/ `asckye/automation-engineering-workbench` v4.1.2+（MIT，V14 SP1–V21）
-- 已在 TIA Portal V20 上验证：连接、读工程树、读写块（SCL / S7DCL / 中文分组）、编译、收尾保存、安全门（坏块拒绝保存）、HMI 设备与画面、多进程并发锁、PLCSIM Advanced V7.0 19/19 E2E
-- 自检：隔离 `D_RUNTIME_DIR` 运行 `gateway/runtime/node.exe gateway/smoke-test.js`（90/90）与 `test-gateway-offline.js`（24/24），覆盖 `1+11` 纯函数单测、`F1–F21` Mock 故障注入矩阵与离线 B/C/analyzer 检查（不依赖 TIA 在运行，具体断言数量与通过情况以脚本末尾实测输出为准）
+- 已在 TIA Portal V20 上验证：连接、读工程树、读写块（SCL / S7DCL / 中文分组 / V20 中文网络标题 XML 回导）、编译、收尾保存、事务回滚、WinCC Unified 画面与离散报警、多进程并发锁、PLCSIM Advanced V7.0 与 Factory I/O 3D 联合仿真
+- 自检：隔离 `D_RUNTIME_DIR` 运行 `gateway/runtime/node.exe gateway/smoke-test.js`（90/90）与 `test-gateway-offline.js`（34/34），覆盖 `1+13` 纯函数单测、`F1–F21` Mock 故障注入矩阵与离线 B/C/analyzer 检查（不依赖 TIA 在运行，具体断言数量与通过情况以脚本末尾实测输出为准）
