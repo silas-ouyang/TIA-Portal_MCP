@@ -2641,6 +2641,353 @@ function makeGatewayClient(tag, extraEnv) {
 
       return `GetExport 2-page unwrap verified (${fullHierJson.length} chars)`;
     });
+
+    await runTest('station_gen.js: 通用6步步序表(JSON) + 旧4步向后兼容 + 非法步序拦截', async () => {
+      const repoRoot = path.resolve(__dirname, '..', '..', '..');
+      const stationGen = require('./lib/station_gen');
+      const analyzerMod = require('./lib/analyzer');
+      const { lintSclSource } = require(path.join(repoRoot, 'benchmarks', 'runner', 'generate-plc-harness'));
+      const sampleXlsx = path.join(repoRoot, 'benchmarks', 'station_builder', 'sample_line_io.xlsx');
+      const smartSortJson = path.join(repoRoot, 'benchmarks', 'station_builder', 'smart_sort_process.json');
+      const legacyJson = path.join(repoRoot, 'benchmarks', 'station_builder', 'sample_line_process.json');
+
+      const smartCfg = JSON.parse(fs.readFileSync(smartSortJson, 'utf8'));
+      const plan = stationGen.generateStationPlan({ file_path: sampleXlsx }, smartCfg);
+      assert.strictEqual(plan.ok, true);
+      assert.strictEqual(plan.process.sequenceMode, 'custom');
+      assert.strictEqual(plan.process.sequence.steps.length, 6);
+      assert.strictEqual(plan.verifyHarness.totalCases, 9);
+
+      const seqBlock = plan.ladBlocks.find((b) => b.name === 'FB_StationSeq_LAD');
+      assert(seqBlock && seqBlock.s7dclValidation && seqBlock.s7dclValidation.ok, 'FB_StationSeq_LAD .s7dcl must validate');
+      assert.strictEqual(seqBlock.spec.networks.length, 20);
+      assert(seqBlock.s7dcl.includes('tempCurStep'), 'Expected #tempCurStep snapshot anti-cascade');
+      assert(seqBlock.s7dcl.includes('tTimeout_10 : Time := T#1200ms'), 'Expected static timeout preset variable');
+      assert(seqBlock.s7dcl.includes('tonTimeout_10'), 'Expected Step 10 timeout monitor');
+      assert(seqBlock.s7dcl.includes('PBox( #statStep60Edge )'), 'Expected PBox batch counting on Step 60');
+
+      const stepTitles = seqBlock.spec.networks.map((n) => n.title);
+      const i60 = stepTitles.findIndex((t) => /: 步 60\b/.test(t));
+      const i50 = stepTitles.findIndex((t) => /: 步 50\b/.test(t));
+      const i10 = stepTitles.findIndex((t) => /: 步 10\b/.test(t));
+      const i0 = stepTitles.findIndex((t) => /: 步 0\b/.test(t));
+      assert(i60 >= 0 && i50 > i60 && i10 > i50 && i0 > i10, `Transition networks must emit in descending step order, got: ${JSON.stringify(stepTitles)}`);
+
+      const fcIn = plan.stationFcs.find((f) => f.name === 'FC_IO_InputMap');
+      assert(fcIn && !/bSimMode/i.test(fcIn.scl), 'Production FC_IO_InputMap must contain zero bSimMode');
+      const dbAlarms = plan.globalDbs.find((d) => d.name === 'DB_HMI_Alarms');
+      assert(dbAlarms && dbAlarms.scl.includes('bSeqTimeoutFault'), 'DB_HMI_Alarms must include bSeqTimeoutFault');
+
+      for (const blk of [...plan.globalDbs, ...plan.instanceDbs, ...plan.stationFcs]) {
+        const lint = lintSclSource('\uFEFF' + blk.scl, { label: blk.name });
+        assert.strictEqual(lint.errors.length, 0, `Unexpected SCL lint errors in ${blk.name}: ${lint.errors.join('; ')}`);
+        const aud = analyzerMod.auditPlcCode({ content: blk.scl, language: 'SCL' });
+        assert.strictEqual(aud.ok, true);
+        assert.strictEqual(aud.summary.errors, 0, `Unexpected audit errors in ${blk.name}`);
+      }
+
+      // 100% backward compatible with legacy sample_line_process.json
+      const legacyCfg = JSON.parse(fs.readFileSync(legacyJson, 'utf8'));
+      const legacyPlan = stationGen.generateStationPlan({ file_path: sampleXlsx }, legacyCfg);
+      assert.strictEqual(legacyPlan.ok, true);
+      assert.strictEqual(legacyPlan.process.sequenceMode, 'legacy');
+      assert.strictEqual(legacyPlan.verifyHarness.totalCases, 7);
+
+      // Fail-closed invalid sequences
+      const dupPlan = stationGen.generateStationPlan(
+        { file_path: sampleXlsx },
+        { stationName: 'DupTest', sequence: { startStep: 10, steps: [
+          { step: 10, name: 'A', actions: [{ motor_fwd: 'M01' }], transitions: [{ when: { sensor: '上料入口光电传感器', state: true }, next: 20 }] },
+          { step: 10, name: 'B', actions: [], transitions: [{ when: 'always', next: 10 }] },
+        ] } }
+      );
+      assert.strictEqual(dupPlan.ok, false);
+      assert.strictEqual(dupPlan.blocked, true);
+
+      const badTargetPlan = stationGen.generateStationPlan(
+        { file_path: sampleXlsx },
+        { stationName: 'BadTarget', sequence: { startStep: 10, steps: [
+          { step: 10, name: 'A', actions: [], transitions: [{ when: 'always', next: 999 }] },
+        ] } }
+      );
+      assert.strictEqual(badTargetPlan.ok, false);
+      assert.strictEqual(badTargetPlan.blocked, true);
+
+      const badEquipPlan = stationGen.generateStationPlan(
+        { file_path: sampleXlsx },
+        { stationName: 'BadEquip', sequence: { startStep: 10, steps: [
+          { step: 10, name: 'A', actions: [{ motor_fwd: 'M99_NotExist' }], transitions: [{ when: 'always', next: 10 }] },
+        ] } }
+      );
+      assert.strictEqual(badEquipPlan.ok, false);
+      assert.strictEqual(badEquipPlan.blocked, true);
+
+      return '6-step custom sequence + legacy backward compatibility + fail-closed validation verified';
+    });
+
+    await runTest('xlsx_io.js & station_gen.js: Excel「工艺步序」页解析与无需JSON整站生成', async () => {
+      const repoRoot = path.resolve(__dirname, '..', '..', '..');
+      const xlsxIo = require('./lib/xlsx_io');
+      const stationGen = require('./lib/station_gen');
+      const sampleXlsx = path.join(repoRoot, 'benchmarks', 'station_builder', 'sample_line_io.xlsx');
+      const wb = xlsxIo.readXlsxWorkbook(sampleXlsx);
+
+      const seqRows = [
+        ['步号', '步骤名称', '并行动作', '跳转条件', '下一步', '超时时间', '批次计数', '说明'],
+        ['10', 'Excel上料等待', 'M01:正转; CYL03:缩回', '传感器:上料入口光电传感器=1', '20', '1.5s', '否', '入口检测'],
+        ['20', 'Excel夹紧定位', 'CYL01:伸出; CYL03:伸出; aux:工位照明灯控制', '伸出到位:CYL01 & 传感器:加工工位到位光电=1', '30', '1200ms', '否', '并行定位'],
+        ['30', 'Excel主轴检测分支', 'CYL01:伸出; M02:正转', '延时:300ms & 传感器:成品高度检测光电=1', '40', '', '否', '合格分支'],
+        ['30', 'Excel主轴检测分支', '', '延时:300ms & 传感器:成品高度检测光电=0', '50', '', '否', '剔除分支'],
+        ['40', 'Excel合格出料', 'CYL01:缩回; CYL03:缩回; M03:正转', '延时:200ms', '60', '', '否', '合格品流转'],
+        ['50', 'Excel剔除推料', 'CYL01:缩回; CYL02:伸出', '伸出到位:CYL02', '60', '1000ms', '否', '不良剔除'],
+        ['60', 'Excel复位计数', 'CYL02:缩回', '无条件', '10', '', '是', '完成一轮计数'],
+      ];
+      const procXlsxPath = path.join(workDir, 'station_with_process_sheet.xlsx');
+      xlsxIo.writeXlsxWorkbook(procXlsxPath, [...wb.sheets, { name: '工艺步序', rows: seqRows }]);
+
+      const val = xlsxIo.validateIoExcel({ file_path: procXlsxPath });
+      assert.strictEqual(val.valid, true, `Excel validation failed: ${JSON.stringify(val.violations)}`);
+      assert.strictEqual(val.hasProcessSequence, true, 'Expected hasProcessSequence=true');
+      const parsedVal = xlsxIo.parseAndValidateIo({ file_path: procXlsxPath });
+      assert(parsedVal.processSequence && parsedVal.processSequence.steps.length === 6, 'Expected 6 steps parsed from Excel process sheet');
+
+      const planFromExcel = stationGen.generateStationPlan({ file_path: procXlsxPath }, { stationName: 'ExcelSeq_Station' });
+      assert.strictEqual(planFromExcel.ok, true);
+      assert.strictEqual(planFromExcel.process.sequenceMode, 'custom');
+      assert.strictEqual(planFromExcel.verifyHarness.totalCases, 9);
+      for (const b of planFromExcel.ladBlocks) {
+        assert.strictEqual(b.s7dclValidation.ok, true, `LAD validation failed for ${b.name}`);
+      }
+
+      return 'Excel process sheet parsed cleanly (6 steps, branch + timeout + custom LAD validated)';
+    });
+
+    await runTest('analyzer.js decode_xml: 定时器/计数器/算术/定标/Sr-Rs/FB与FC Call 逆向解码', async () => {
+      const analyzerMod = require('./lib/analyzer');
+      const simaticXml = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<Document>',
+        '  <SW.Blocks.FB ID="0">',
+        '    <AttributeList><Name>FB_DecodeUnit</Name><ProgrammingLanguage>LAD</ProgrammingLanguage><MemoryLayout>Optimized</MemoryLayout></AttributeList>',
+        '    <ObjectList>',
+        '      <SW.Blocks.CompileUnit ID="1" CompositionName="CompileUnits"><AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4">',
+        '        <Parts>',
+        '          <Access Scope="LocalVariable" UId="21"><Symbol><Component Name="bEn"/></Symbol></Access>',
+        '          <Access Scope="LiteralConstant" UId="22"><Constant><ConstantType>Time</ConstantType><ConstantValue>T#500ms</ConstantValue></Constant></Access>',
+        '          <Access Scope="LocalVariable" UId="23"><Symbol><Component Name="bOutTon"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="24"><Symbol><Component Name="bPulse"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="25"><Symbol><Component Name="statEdge"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="26"><Symbol><Component Name="bRst"/></Symbol></Access>',
+        '          <Access Scope="LiteralConstant" UId="27"><Constant><ConstantType>Int</ConstantType><ConstantValue>10</ConstantValue></Constant></Access>',
+        '          <Access Scope="LocalVariable" UId="28"><Symbol><Component Name="cntVal"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="29"><Symbol><Component Name="bCtuQ"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="30"><Symbol><Component Name="bCd"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="31"><Symbol><Component Name="bLd"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="32"><Symbol><Component Name="bCtudUp"/></Symbol></Access>',
+        '          <Part Name="Contact" UId="40"/>',
+        '          <Part Name="TON" Version="1.0" UId="41"><Instance Scope="LocalVariable" UId="42"><Component Name="ton1"/></Instance></Part>',
+        '          <Part Name="Coil" UId="43"/>',
+        '          <Part Name="Contact" UId="44"/>',
+        '          <Part Name="PBox" UId="45"/>',
+        '          <Part Name="CTU" Version="1.0" UId="46"><Instance Scope="LocalVariable" UId="47"><Component Name="ctu1"/></Instance></Part>',
+        '          <Part Name="Coil" UId="48"/>',
+        '          <Part Name="CTUD" Version="1.0" UId="49"><Instance Scope="LocalVariable" UId="50"><Component Name="ctud1"/></Instance></Part>',
+        '          <Part Name="Coil" UId="51"/>',
+        '        </Parts>',
+        '        <Wires>',
+        '          <Wire UId="60"><Powerrail/><NameCon UId="40" Name="in"/></Wire>',
+        '          <Wire UId="61"><IdentCon UId="21"/><NameCon UId="40" Name="operand"/></Wire>',
+        '          <Wire UId="62"><NameCon UId="40" Name="out"/><NameCon UId="41" Name="IN"/></Wire>',
+        '          <Wire UId="63"><IdentCon UId="22"/><NameCon UId="41" Name="PT"/></Wire>',
+        '          <Wire UId="64"><NameCon UId="41" Name="Q"/><NameCon UId="43" Name="in"/></Wire>',
+        '          <Wire UId="65"><IdentCon UId="23"/><NameCon UId="43" Name="operand"/></Wire>',
+        '          <Wire UId="66"><Powerrail/><NameCon UId="44" Name="in"/></Wire>',
+        '          <Wire UId="67"><IdentCon UId="24"/><NameCon UId="44" Name="operand"/></Wire>',
+        '          <Wire UId="68"><NameCon UId="44" Name="out"/><NameCon UId="45" Name="in"/></Wire>',
+        '          <Wire UId="69"><IdentCon UId="25"/><NameCon UId="45" Name="bit"/></Wire>',
+        '          <Wire UId="70"><NameCon UId="45" Name="out"/><NameCon UId="46" Name="CU"/></Wire>',
+        '          <Wire UId="71"><IdentCon UId="26"/><NameCon UId="46" Name="R"/></Wire>',
+        '          <Wire UId="72"><IdentCon UId="27"/><NameCon UId="46" Name="PV"/></Wire>',
+        '          <Wire UId="73"><NameCon UId="46" Name="CV"/><IdentCon UId="28"/></Wire>',
+        '          <Wire UId="74"><NameCon UId="46" Name="Q"/><NameCon UId="48" Name="in"/></Wire>',
+        '          <Wire UId="75"><IdentCon UId="29"/><NameCon UId="48" Name="operand"/></Wire>',
+        '          <Wire UId="76"><Powerrail/><NameCon UId="49" Name="CU"/></Wire>',
+        '          <Wire UId="77"><IdentCon UId="30"/><NameCon UId="49" Name="CD"/></Wire>',
+        '          <Wire UId="78"><IdentCon UId="26"/><NameCon UId="49" Name="R"/></Wire>',
+        '          <Wire UId="79"><IdentCon UId="31"/><NameCon UId="49" Name="LD"/></Wire>',
+        '          <Wire UId="80"><IdentCon UId="27"/><NameCon UId="49" Name="PV"/></Wire>',
+        '          <Wire UId="81"><NameCon UId="49" Name="QU"/><NameCon UId="51" Name="in"/></Wire>',
+        '          <Wire UId="82"><IdentCon UId="32"/><NameCon UId="51" Name="operand"/></Wire>',
+        '        </Wires>',
+        '      </FlgNet></NetworkSource></AttributeList></SW.Blocks.CompileUnit>',
+        '      <SW.Blocks.CompileUnit ID="2" CompositionName="CompileUnits"><AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4">',
+        '        <Parts>',
+        '          <Access Scope="LiteralConstant" UId="101"><Constant><ConstantType>Int</ConstantType><ConstantValue>0</ConstantValue></Constant></Access>',
+        '          <Access Scope="LocalVariable" UId="102"><Symbol><Component Name="rawAi"/></Symbol></Access>',
+        '          <Access Scope="LiteralConstant" UId="103"><Constant><ConstantType>Int</ConstantType><ConstantValue>27648</ConstantValue></Constant></Access>',
+        '          <Access Scope="LocalVariable" UId="104"><Symbol><Component Name="normVal"/></Symbol></Access>',
+        '          <Access Scope="LiteralConstant" UId="105"><Constant><ConstantType>Real</ConstantType><ConstantValue>100.0</ConstantValue></Constant></Access>',
+        '          <Access Scope="LocalVariable" UId="106"><Symbol><Component Name="scaledVal"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="107"><Symbol><Component Name="a"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="108"><Symbol><Component Name="b"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="109"><Symbol><Component Name="sum"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="110"><Symbol><Component Name="rOut"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="111"><Symbol><Component Name="bEn"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="112"><Symbol><Component Name="statLatch"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="113"><Symbol><Component Name="bRst"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="114"><Symbol><Component Name="bLatchQ"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="115"><Symbol><Component Name="bCmpQ"/></Symbol></Access>',
+        '          <Access Scope="LocalVariable" UId="116"><Symbol><Component Name="iRet"/></Symbol></Access>',
+        '          <Part Name="Normalize" UId="120"/>',
+        '          <Part Name="Scale_X" UId="121"/>',
+        '          <Part Name="Add" UId="122"/>',
+        '          <Part Name="Convert" UId="123"/>',
+        '          <Part Name="Contact" UId="124"/>',
+        '          <Part Name="Ge" UId="125"/>',
+        '          <Part Name="Coil" UId="126"/>',
+        '          <Part Name="Contact" UId="127"/>',
+        '          <Part Name="Sr" UId="128"/>',
+        '          <Part Name="Coil" UId="129"/>',
+        '          <Call UId="130"><CallInfo Name="FC_SubHelper" BlockType="FC"><Parameter Name="in1" Section="Input" Type="Int"/><Parameter Name="ioVal" Section="InOut" Type="Int"/><Parameter Name="out1" Section="Output" Type="Int"/><Parameter Name="Ret_Val" Section="Return" Type="Int"/></CallInfo></Call>',
+        '        </Parts>',
+        '        <Wires>',
+        '          <Wire UId="140"><Powerrail/><NameCon UId="120" Name="en"/></Wire>',
+        '          <Wire UId="141"><IdentCon UId="101"/><NameCon UId="120" Name="min"/></Wire>',
+        '          <Wire UId="142"><IdentCon UId="102"/><NameCon UId="120" Name="value"/></Wire>',
+        '          <Wire UId="143"><IdentCon UId="103"/><NameCon UId="120" Name="max"/></Wire>',
+        '          <Wire UId="144"><NameCon UId="120" Name="out"/><IdentCon UId="104"/></Wire>',
+        '          <Wire UId="145"><NameCon UId="120" Name="eno"/><NameCon UId="121" Name="en"/></Wire>',
+        '          <Wire UId="146"><IdentCon UId="101"/><NameCon UId="121" Name="min"/></Wire>',
+        '          <Wire UId="147"><IdentCon UId="104"/><NameCon UId="121" Name="value"/></Wire>',
+        '          <Wire UId="148"><IdentCon UId="105"/><NameCon UId="121" Name="max"/></Wire>',
+        '          <Wire UId="149"><NameCon UId="121" Name="out"/><IdentCon UId="106"/></Wire>',
+        '          <Wire UId="150"><Powerrail/><NameCon UId="122" Name="en"/></Wire>',
+        '          <Wire UId="151"><IdentCon UId="107"/><NameCon UId="122" Name="in1"/></Wire>',
+        '          <Wire UId="152"><IdentCon UId="108"/><NameCon UId="122" Name="in2"/></Wire>',
+        '          <Wire UId="153"><NameCon UId="122" Name="out"/><IdentCon UId="109"/></Wire>',
+        '          <Wire UId="154"><Powerrail/><NameCon UId="123" Name="en"/></Wire>',
+        '          <Wire UId="155"><IdentCon UId="109"/><NameCon UId="123" Name="in"/></Wire>',
+        '          <Wire UId="156"><NameCon UId="123" Name="out"/><IdentCon UId="110"/></Wire>',
+        '          <Wire UId="157"><Powerrail/><NameCon UId="124" Name="in"/></Wire>',
+        '          <Wire UId="158"><IdentCon UId="111"/><NameCon UId="124" Name="operand"/></Wire>',
+        '          <Wire UId="159"><NameCon UId="124" Name="out"/><NameCon UId="125" Name="pre"/></Wire>',
+        '          <Wire UId="160"><IdentCon UId="107"/><NameCon UId="125" Name="in1"/></Wire>',
+        '          <Wire UId="161"><IdentCon UId="101"/><NameCon UId="125" Name="in2"/></Wire>',
+        '          <Wire UId="162"><NameCon UId="125" Name="out"/><NameCon UId="126" Name="in"/></Wire>',
+        '          <Wire UId="163"><IdentCon UId="115"/><NameCon UId="126" Name="operand"/></Wire>',
+        '          <Wire UId="164"><Powerrail/><NameCon UId="127" Name="in"/></Wire>',
+        '          <Wire UId="165"><IdentCon UId="111"/><NameCon UId="127" Name="operand"/></Wire>',
+        '          <Wire UId="166"><NameCon UId="127" Name="out"/><NameCon UId="128" Name="s"/></Wire>',
+        '          <Wire UId="167"><IdentCon UId="112"/><NameCon UId="128" Name="operand"/></Wire>',
+        '          <Wire UId="168"><IdentCon UId="113"/><NameCon UId="128" Name="r1"/></Wire>',
+        '          <Wire UId="169"><NameCon UId="128" Name="q"/><NameCon UId="129" Name="in"/></Wire>',
+        '          <Wire UId="170"><IdentCon UId="114"/><NameCon UId="129" Name="operand"/></Wire>',
+        '          <Wire UId="171"><Powerrail/><NameCon UId="130" Name="en"/></Wire>',
+        '          <Wire UId="172"><IdentCon UId="107"/><NameCon UId="130" Name="in1"/></Wire>',
+        '          <Wire UId="173"><IdentCon UId="108"/><NameCon UId="130" Name="ioVal"/></Wire>',
+        '          <Wire UId="174"><NameCon UId="130" Name="out1"/><IdentCon UId="109"/></Wire>',
+        '          <Wire UId="175"><NameCon UId="130" Name="Ret_Val"/><IdentCon UId="116"/></Wire>',
+        '        </Wires>',
+        '      </FlgNet></NetworkSource></AttributeList></SW.Blocks.CompileUnit>',
+        '    </ObjectList>',
+        '  </SW.Blocks.FB>',
+        '</Document>',
+      ].join('\n');
+
+      const dec = analyzerMod.decodeSimaticMl({ content: simaticXml });
+      assert.strictEqual(dec.ok, true);
+      assert.strictEqual(dec.unfoldedParts.length, 0, `Expected 0 unfoldedParts, got ${JSON.stringify(dec.unfoldedParts)}`);
+      for (const tok of [
+        '#ton1(',
+        'R_EDGE(mem := #statEdge)',
+        '#ctu1(',
+        '#ctud1(',
+        'NORM_X(',
+        'SCALE_X(',
+        '(#a + #b)',
+        'CONVERT(',
+        '(#bEn AND (#a >= 0))',
+        '(* SR UId=128 *)',
+        '"FC_SubHelper"(',
+        'ioVal := #b',
+        'out1 => #sum',
+        '#iRet := "FC_SubHelper"',
+      ]) {
+        assert(dec.pseudoScl.includes(tok), `Missing decoded token "${tok}" in:\n${dec.pseudoScl}`);
+      }
+
+      return 'decode_xml verified TON/CTU/CTUD/PBox/Normalize/Scale_X/Add/Convert/Ge+pre/Sr/FC Call (0 unfoldedParts)';
+    });
+
+    await runTest('analyzer.js redteam_audit & impact: 存量工程混合目录体检与 XML 写追踪', async () => {
+      const analyzerMod = require('./lib/analyzer');
+      const rtDir = path.join(workDir, 'legacy_redteam_proj');
+      fs.mkdirSync(rtDir, { recursive: true });
+
+      const dbStdXml = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<Document><SW.Blocks.GlobalDB ID="0"><AttributeList>',
+        '  <Name>DB_StdLegacy</Name><MemoryLayout>Standard</MemoryLayout>',
+        '</AttributeList></SW.Blocks.GlobalDB></Document>',
+      ].join('\n');
+      fs.writeFileSync(path.join(rtDir, 'DB_StdLegacy.xml'), dbStdXml, 'utf8');
+
+      const fcDoubleCoilXml = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<Document><SW.Blocks.FC ID="0"><AttributeList><Name>FC_LegacyBad</Name><ProgrammingLanguage>LAD</ProgrammingLanguage><MemoryLayout>Optimized</MemoryLayout></AttributeList>',
+        '<ObjectList><SW.Blocks.CompileUnit ID="1" CompositionName="CompileUnits"><AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4">',
+        '  <Parts>',
+        '    <Access Scope="GlobalVariable" UId="20"><Symbol><Component Name="DB_StdLegacy"/><Component Name="Flag"/></Symbol></Access>',
+        '    <Access Scope="LiteralConstant" UId="21"><Constant><ConstantType>Int</ConstantType><ConstantValue>1</ConstantValue></Constant></Access>',
+        '    <Access Scope="GlobalVariable" UId="22"><Symbol><Component Name="DB_StdLegacy"/><Component Name="Val"/></Symbol></Access>',
+        '    <Part Name="Coil" UId="30"/>',
+        '    <Part Name="Coil" UId="31"/>',
+        '    <Part Name="Move" UId="32"/>',
+        '  </Parts>',
+        '  <Wires>',
+        '    <Wire UId="40"><Powerrail/><NameCon UId="30" Name="in"/></Wire>',
+        '    <Wire UId="41"><IdentCon UId="20"/><NameCon UId="30" Name="operand"/></Wire>',
+        '    <Wire UId="42"><Powerrail/><NameCon UId="31" Name="in"/></Wire>',
+        '    <Wire UId="43"><IdentCon UId="20"/><NameCon UId="31" Name="operand"/></Wire>',
+        '    <Wire UId="44"><Powerrail/><NameCon UId="32" Name="en"/></Wire>',
+        '    <Wire UId="45"><IdentCon UId="21"/><NameCon UId="32" Name="in"/></Wire>',
+        '    <Wire UId="46"><NameCon UId="32" Name="out1"/><IdentCon UId="22"/></Wire>',
+        '  </Wires>',
+        '</FlgNet></NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.FC></Document>',
+      ].join('\n');
+      fs.writeFileSync(path.join(rtDir, 'FC_LegacyBad.xml'), fcDoubleCoilXml, 'utf8');
+
+      const ob1Xml = [
+        '<?xml version="1.0" encoding="utf-8"?>',
+        '<Document><SW.Blocks.OB ID="0"><AttributeList><Name>Main</Name><ProgrammingLanguage>LAD</ProgrammingLanguage><MemoryLayout>Optimized</MemoryLayout></AttributeList>',
+        '<ObjectList><SW.Blocks.CompileUnit ID="1" CompositionName="CompileUnits"><AttributeList><NetworkSource><FlgNet xmlns="http://www.siemens.com/automation/Openness/SW/NetworkSource/FlgNet/v4">',
+        '  <Parts><Call UId="10"><CallInfo Name="FC_LegacyBad" BlockType="FC"/></Call></Parts>',
+        '  <Wires><Wire UId="11"><Powerrail/><NameCon UId="10" Name="en"/></Wire></Wires>',
+        '</FlgNet></NetworkSource></AttributeList></SW.Blocks.CompileUnit></ObjectList></SW.Blocks.OB></Document>',
+      ].join('\n');
+      fs.writeFileSync(path.join(rtDir, 'Main.xml'), ob1Xml, 'utf8');
+
+      fs.writeFileSync(
+        path.join(rtDir, 'FB_OrphanLegacy.scl'),
+        'FUNCTION_BLOCK "FB_OrphanLegacy"\nVERSION : 0.1\nBEGIN\n    "DB_StdLegacy".Flag := TRUE;\nEND_FUNCTION_BLOCK\n',
+        'utf8'
+      );
+
+      const rt = analyzerMod.redteamAuditProject({ dir: rtDir });
+      assert.strictEqual(rt.ok, true);
+      assert(typeof rt.summaryMarkdown === 'string' && rt.summaryMarkdown.includes('红队体检报告'), 'Expected Chinese redteam markdown summary');
+      const rules = new Set(rt.findings.map((f) => f.rule));
+      assert(rules.has('xml-double-coil'), `Expected xml-double-coil, got ${[...rules].join(',')}`);
+      assert(rules.has('standard-access-db'), `Expected standard-access-db, got ${[...rules].join(',')}`);
+      assert(rules.has('orphan-block'), `Expected orphan-block, got ${[...rules].join(',')}`);
+
+      const imp = analyzerMod.analyzeReferencesAndImpact({ dir: rtDir, target: 'DB_StdLegacy.Val' });
+      assert.strictEqual(imp.ok, true);
+      const valRefs = (imp.targetImpact && imp.targetImpact.symbolReferences && imp.targetImpact.symbolReferences['DB_StdLegacy.Val']) || [];
+      assert(valRefs.some((w) => w.block === 'FC_LegacyBad' && w.access === 'Write'), `Expected XML Move write tracking, got ${JSON.stringify(valRefs)}`);
+
+      return `redteam_audit verified (${rt.findings.length} findings, impact valRefs=${valRefs.length})`;
+    });
   } finally {
     for (const fn of cleanupHooks) {
       try {

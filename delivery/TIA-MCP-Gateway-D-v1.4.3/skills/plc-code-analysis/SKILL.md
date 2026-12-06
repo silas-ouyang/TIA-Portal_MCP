@@ -15,9 +15,12 @@ description: >
 |---|---|---|
 | **Raw SCL / ST** | `.scl` / `.st` 文本（`FUNCTION_BLOCK` / `FUNCTION` / `ORGANIZATION_BLOCK` / `DATA_BLOCK`） | 直接调用 `d_analyze(action: "audit")` |
 | **SIMATIC SD (V20/V21)** | `.s7dcl` + `.s7res` 资源文件 | 合并资源文本，调用 `d_analyze(action: "audit")` 核查规则 |
-| **SimaticML XML** | `<Document>` / `<SW.Blocks.FB|FC|OB>` / `<FlgNet>` | 先调用 `d_analyze(action: "decode_xml")` 将梯形图网表折叠为带 `UId` 溯源的可读伪 SCL，再调用 `d_analyze(action: "audit")`。对 `unfoldedParts` 告警元件**必须人工核对原 XML**，绝不靠猜 |
+| **SimaticML XML** | `<Document>` / `<SW.Blocks.FB|FC|OB>` / `<FlgNet>` | 先调用 `d_analyze(action: "decode_xml")` 将梯形图网表（支持 `Contact`/`PBox`/`NBox`/`Coil`/`SCoil`/`RCoil`/`SR`/`RS`/`TON`/`TOF`/`TP`/`TONR`/`CTU`/`CTD`/`CTUD`/`ADD`/`SUB`/`MUL`/`DIV`/`MOD`/`MOVE`/`Convert`/`Normalize`/`Norm_X`/`Scale_X`/比较器含 `pre` 串联使能/FB 与 FC `<Call>` 实参绑定）折叠为带 `UId` 溯源的可读伪 SCL，再调用 `d_analyze(action: "audit")`。对 `unfoldedParts` 告警元件**必须人工核对原 XML**，绝不靠猜 |
 
-若要同时评估多个文件间的跨块调用、未读只写变量与变更爆炸半径，调用：
+针对导出的存量老项目整个目录（混合 XML / SCL / S7DCL），可直接一键调用：
+- `d_analyze({ action: "redteam_audit", dir: "<导出目录>", target: "<可选关注符号/块名>" })` —— 自动串联 XML 逆向解码 + 静态审计 + 跨块引用与影响分析，检出双线圈（`xml-double-coil`）、孤立死块（`orphan-block`）、标准访问 DB（`standard-access-db`）、Know-How 保护块、未解析元件及只写未读/只读未写符号，输出分级问题清单与中文体检报告（`summaryMarkdown`）。
+
+若要单独评估多个文件间的跨块调用、未读只写变量与变更爆炸半径，调用：
 - `d_analyze({ action: "impact", dir: "<导出目录>", target: "<目标块或符号>" })`
 若需核对非优化标准 DB 的绝对偏移地址（例如对接 HMI 绝对地址或通信协议），调用：
 - `d_analyze({ action: "db_layout", content: "<DB源码或XML>", udtContents: [...], dbNumber: 10 })`

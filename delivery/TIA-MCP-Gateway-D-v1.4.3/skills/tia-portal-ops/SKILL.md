@@ -30,7 +30,7 @@ d_finish      收尾三连（转离线→编译 0 错→保存；遇 pending_rec
 d_call        任意上游任意工具透传（支持 timeoutMs 与 retries 退避，但写工具遇超时/断连触发 OUTCOME_UNKNOWN 禁重放；拦危险导出路径；自动剥离 A archive_project 双后缀并附着人工指引）
 d_list_tools  查某上游可见工具（B/W 带 filter 时同步查全量工具）
 d_diag        统一诊断面板（mode: all|online|plc_web|audit）：TIA 在线状态（已连接时）+ 可选 PLC Web API（/api/jsonrpc，需显式传 plc_ip 且受白名单保护，支持 read_vars/browse_var/include_alarms）+ pending_recovery.json 与 d.log 哈希链完整性（chainIntegrity）及审计尾部/usageSummary；无需先 d_connect
-d_analyze     离线只读分析套件（无需连 TIA，支持 --read-only）：audit（SCL/S7DCL/XML 语义安全审计）、db_layout（非优化标准 DB 绝对偏移表）、impact（离线调用图与爆炸半径）、decode_xml（SimaticML LAD/FBD 折叠伪 SCL + UId 溯源）、cpu_select（S7-1200/1500 选型）、validate_spec（Spec 规则 + G5 安全校验）、preview_lad（ASCII 梯形图预览）、validate_io_excel（Excel .xlsx/.csv I/O 点表前置防呆强校验：地址冲突/越界、类型宽度、急停/过载 NC 安全极性拦截）、plan_station（Excel 点表 + 工艺描述一键综合 S7-1500 整站蓝图 + WinCC Unified 报警表 + PLCSIM 验收脚本）
+d_analyze     离线只读分析套件（无需连 TIA，支持 --read-only）：audit（SCL/S7DCL/XML 语义安全审计）、db_layout（非优化标准 DB 绝对偏移表）、impact（离线调用图与爆炸半径，含 XML 写目标识别）、decode_xml（SimaticML LAD/FBD 折叠伪 SCL + UId 溯源，全面支持 TON/TOF/TP/TONR、CTU/CTD/CTUD、ADD/SUB/MUL/DIV/MOD/MOVE/Convert、Normalize/Norm_X/Scale_X、比较器、Sr/Rs 与 FB/FC Call 实参绑定）、redteam_audit（存量老工程混合目录一键红队体检与中文缺陷摘要）、cpu_select（S7-1200/1500 选型）、validate_spec（Spec 规则 + G5 安全校验）、preview_lad（ASCII 梯形图预览）、validate_io_excel（Excel .xlsx/.csv I/O 点表前置防呆强校验与「工艺步序」页解析）、plan_station（Excel 点表 + 通用 JSON 步序/Excel 工艺表一键综合 S7-1500 整站蓝图 + 任意步数 V20 中文 LAD 顺控 + 单步超时/分支/并行动作 + WinCC Unified 报警表 + PLCSIM 验收脚本）
 ```
 
 要点：

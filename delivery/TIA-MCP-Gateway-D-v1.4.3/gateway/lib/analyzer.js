@@ -1029,7 +1029,7 @@ function analyzeReferencesAndImpact(args = {}) {
     blocks[blockName] = { file: item.path, format: fmt };
 
     if (fmt === 'xml') {
-      const callRe = /<CallInfo\s+Name="([^"]+)"/gi;
+      const callRe = /<CallInfo\b[^>]*Name="([^"]+)"/gi;
       let cm;
       while ((cm = callRe.exec(raw)) !== null) {
         const callee = cm[1].trim();
@@ -1037,12 +1037,34 @@ function analyzeReferencesAndImpact(args = {}) {
         calls.push({ caller: blockName, callee, file: item.path, line });
         recordEdge(blockName, callee);
       }
+      const decoded = decodeSimaticMl({ content: raw, file_path: item.path });
+      const writtenGlobalSet = new Set();
+      const readGlobalSet = new Set();
+      if (decoded && decoded.ok) {
+        for (const sym of decoded.symbolsWritten || []) {
+          if (sym.startsWith('"')) {
+            const clean = sym.replace(/"/g, '');
+            writtenGlobalSet.add(clean);
+            recordSymbol(clean, 'Write', blockName, item.path, 1);
+          }
+        }
+        for (const sym of decoded.symbolsRead || []) {
+          if (sym.startsWith('"')) {
+            const clean = sym.replace(/"/g, '');
+            readGlobalSet.add(clean);
+            recordSymbol(clean, 'Read', blockName, item.path, 1);
+          }
+        }
+      }
       const globalRe = /<Access\b[^>]*Scope="GlobalVariable"[^>]*>([\s\S]*?)<\/Access>/gi;
       let gm;
       while ((gm = globalRe.exec(raw)) !== null) {
         const comps = [...gm[1].matchAll(/<Component\s+Name="([^"]+)"/gi)].map((x) => x[1]);
         if (comps.length > 0) {
-          recordSymbol(comps.join('.'), 'Read', blockName, item.path, lineNumberAt(raw, gm.index));
+          const clean = comps.join('.');
+          if (!writtenGlobalSet.has(clean) && !readGlobalSet.has(clean)) {
+            recordSymbol(clean, 'Read', blockName, item.path, lineNumberAt(raw, gm.index));
+          }
         }
       }
       continue;
@@ -1168,29 +1190,143 @@ function parseXmlAttrs(attrText) {
   return attrs;
 }
 
+function unescapeXmlEntities(str) {
+  return String(str == null ? '' : str)
+    .replace(/&#x([0-9A-Fa-f]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#(\d+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&amp;/g, '&');
+}
+
+function extractTopLevelXmlElements(region, tagNames) {
+  const namesPattern = tagNames.join('|');
+  const tagRe = new RegExp(`<(\\/)?(${namesPattern})(?:\\s([^>]*?))?(\\/)?>`, 'gi');
+  const out = [];
+  let depth = 0;
+  let active = null;
+  let m;
+  while ((m = tagRe.exec(region)) !== null) {
+    const isClose = Boolean(m[1]);
+    const tagName = m[2];
+    const attrText = m[3] || '';
+    const isSelfClose = Boolean(m[4]);
+
+    if (depth === 0) {
+      if (isClose) continue;
+      if (isSelfClose) {
+        out.push({ tag: tagName, attrs: parseXmlAttrs(attrText), inner: '', full: m[0] });
+        continue;
+      }
+      active = {
+        tag: tagName,
+        attrs: parseXmlAttrs(attrText),
+        startIdx: m.index,
+        innerStart: m.index + m[0].length,
+      };
+      depth = 1;
+    } else if (active && tagName.toLowerCase() === active.tag.toLowerCase()) {
+      if (isClose) {
+        depth--;
+        if (depth === 0) {
+          out.push({
+            tag: active.tag,
+            attrs: active.attrs,
+            inner: region.slice(active.innerStart, m.index),
+            full: region.slice(active.startIdx, m.index + m[0].length),
+          });
+          active = null;
+        }
+      } else if (!isSelfClose) {
+        depth++;
+      }
+    }
+  }
+  return out;
+}
+
+function extractMultilingualTextValue(unitXml, compName) {
+  const blockRe = new RegExp(`<MultilingualText\\b[^>]*CompositionName="${compName}"[^>]*>([\\s\\S]*?)<\\/MultilingualText>`, 'i');
+  const m = unitXml.match(blockRe);
+  if (m) {
+    const items = [...m[1].matchAll(/<MultilingualTextItem\b[\s\S]*?<Culture>([^<]*)<\/Culture>[\s\S]*?<Text[^>]*>([\s\S]*?)<\/Text>[\s\S]*?<\/MultilingualTextItem>/gi)];
+    const zh = items.find((x) => /zh/i.test(x[1]) && x[2].trim());
+    const en = items.find((x) => /en/i.test(x[1]) && x[2].trim());
+    const first = items.find((x) => x[2].trim());
+    const picked = zh || en || first;
+    if (picked) return unescapeXmlEntities(picked[2].trim());
+  }
+  if (compName === 'Title') {
+    const legacyM = unitXml.match(/<AttributeList>[\s\S]*?<Title>[\s\S]*?<Text[^>]*>([^<]*)<\/Text>/i);
+    if (legacyM && legacyM[1].trim()) return unescapeXmlEntities(legacyM[1].trim());
+  }
+  return '';
+}
+
+function decodeSymbolComponents(xmlFragment, scope) {
+  const comps = [...xmlFragment.matchAll(/<Component\b([^>]*)/gi)]
+    .map((m) => unescapeXmlEntities(parseXmlAttrs(m[1]).Name || ''))
+    .filter(Boolean);
+  if (comps.length === 0) return null;
+  if (scope === 'LocalVariable') return `#${comps.join('.')}`;
+  if (comps.length === 1) return `"${comps[0]}"`;
+  return `"${comps[0]}".${comps.slice(1).join('.')}`;
+}
+
 function decodeAccessNode(accessXml) {
   const scopeM = accessXml.match(/\bScope="([^"]+)"/i);
   const scope = scopeM ? scopeM[1] : '';
-  const comps = [...accessXml.matchAll(/<Component\b([^>]*)/gi)].map((m) => parseXmlAttrs(m[1]).Name).filter(Boolean);
-  if (comps.length > 0) {
-    const joined = comps.join('.');
-    return scope === 'LocalVariable' ? `#${joined}` : `"${joined}"`;
+
+  if (scope === 'Address') {
+    const addrM = accessXml.match(/<Address\b([^>]*)/i);
+    if (addrM) {
+      const a = parseXmlAttrs(addrM[1]);
+      const areaChar =
+        /^Input$/i.test(a.Area) ? 'I' : /^Output$/i.test(a.Area) ? 'Q' : /^Memory$/i.test(a.Area) ? 'M' : a.Area || '';
+      const bitOff = Number(a.BitOffset);
+      if (areaChar && Number.isFinite(bitOff)) {
+        if (/^Bool$/i.test(a.Type || '')) {
+          return `%${areaChar}${Math.floor(bitOff / 8)}.${bitOff % 8}`;
+        }
+        const byteOff = Math.floor(bitOff / 8);
+        const wCode = /^(?:Byte|SInt|USInt|Char)$/i.test(a.Type || '')
+          ? 'B'
+          : /^(?:DWord|DInt|UDInt|Real|Time)$/i.test(a.Type || '')
+            ? 'D'
+            : 'W';
+        return `%${areaChar}${wCode}${byteOff}`;
+      }
+    }
   }
+
+  if (scope === 'LiteralConstant' || scope === 'TypedConstant' || scope === 'GlobalConstant') {
+    const constNameM = accessXml.match(/<ConstantName>([^<]+)<\/ConstantName>/i);
+    const constValM = accessXml.match(/<ConstantValue>([^<]+)<\/ConstantValue>/i);
+    const constTypeM = accessXml.match(/<ConstantType>([^<]+)<\/ConstantType>/i);
+    if (constNameM) return `"${unescapeXmlEntities(constNameM[1].trim())}"`;
+    if (constValM) {
+      const val = unescapeXmlEntities(constValM[1].trim());
+      const cType = constTypeM ? constTypeM[1].trim() : '';
+      if (cType && /^(?:Time|S5Time|Date|Word|DWord|Byte)$/i.test(cType) && !val.includes('#')) {
+        return `${cType}#${val}`;
+      }
+      return val;
+    }
+  }
+
+  const symStr = decodeSymbolComponents(accessXml, scope);
+  if (symStr) return symStr;
+
   const constM = accessXml.match(/<ConstantValue>([^<]+)<\/ConstantValue>/i);
-  if (constM) return constM[1].trim();
-  const symM = accessXml.match(/<Symbol>[\s\S]*?<\/Symbol>/i);
-  if (symM) {
-    const innerComps = [...symM[0].matchAll(/<Component\b([^>]*)/gi)].map((m) => parseXmlAttrs(m[1]).Name).filter(Boolean);
-    if (innerComps.length > 0) return innerComps.join('.');
-  }
+  if (constM) return unescapeXmlEntities(constM[1].trim());
   return '<expr>';
 }
 
 function decodeFlgNetUnit(unitXml, unitIdx) {
-  const titleM =
-    unitXml.match(/<AttributeList>[\s\S]*?<Title>[\s\S]*?<Text[^>]*>([^<]*)<\/Text>/i) ||
-    unitXml.match(/<MultiLingualText[^>]*CompositionName="Title"[\s\S]*?<Text[^>]*>([^<]*)<\/Text>/i);
-  const netTitle = titleM ? titleM[1].trim() : `Network ${unitIdx + 1}`;
+  const netTitle = extractMultilingualTextValue(unitXml, 'Title') || `Network ${unitIdx + 1}`;
+  const netComment = extractMultilingualTextValue(unitXml, 'Comment');
 
   const sclM = unitXml.match(/<StructuredText\b[\s\S]*?<\/StructuredText>/i);
   if (sclM) {
@@ -1200,11 +1336,13 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     return {
       network: unitIdx + 1,
       title: netTitle,
+      ...(netComment ? { comment: netComment } : {}),
       kind: 'SCL',
       pseudoScl: `// Network ${unitIdx + 1}: ${netTitle}\n${tokens.trim() || '(StructuredText)'}`,
       unfoldedParts: [],
       symbolsRead: [],
       symbolsWritten: [],
+      calls: [],
     };
   }
 
@@ -1213,65 +1351,137 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     return {
       network: unitIdx + 1,
       title: netTitle,
+      ...(netComment ? { comment: netComment } : {}),
       kind: 'empty',
       pseudoScl: `// Network ${unitIdx + 1}: ${netTitle} (empty)`,
       unfoldedParts: [],
       symbolsRead: [],
       symbolsWritten: [],
+      calls: [],
     };
   }
 
   const flg = flgM[0];
+  const partsSectionM = flg.match(/<Parts\b[^>]*>([\s\S]*?)<\/Parts>/i);
+  const wiresSectionM = flg.match(/<Wires\b[^>]*>([\s\S]*?)<\/Wires>/i);
+  const partsInner = partsSectionM ? partsSectionM[1] : flg;
+  const wiresInner = wiresSectionM ? wiresSectionM[1] : flg;
+
   const partsByUid = new Map();
   const accessesByUid = new Map();
   const partOrder = [];
 
-  // Parse <Access ...>...</Access>
-  const accessRe = /<Access\b([^>]*)>([\s\S]*?)<\/Access>/gi;
-  let am;
-  while ((am = accessRe.exec(flg)) !== null) {
-    const attrs = parseXmlAttrs(am[1]);
-    if (attrs.UId) accessesByUid.set(attrs.UId, decodeAccessNode(am[0]));
-  }
-
-  // Parse <Part .../> or <Part ...>...</Part>
-  const partRe = /<Part\b([^>]*?)(?:\/>|>([\s\S]*?)<\/Part>)/gi;
-  let pm;
-  while ((pm = partRe.exec(flg)) !== null) {
-    const attrs = parseXmlAttrs(pm[1]);
-    const inner = pm[2] || '';
+  const topNodes = extractTopLevelXmlElements(partsInner, ['Access', 'Part', 'Call']);
+  for (const node of topNodes) {
+    const tagLower = node.tag.toLowerCase();
+    const attrs = node.attrs;
     if (!attrs.UId) continue;
-    const negatedPins = new Set([...inner.matchAll(/<Negated\b([^>]*)/gi)].map((x) => parseXmlAttrs(x[1]).Name).filter(Boolean));
-    const tplTypeM = inner.match(/<TemplateValue\b[^>]*Name="SrcType"[^>]*>([^<]+)<\/TemplateValue>/i);
-    const p = {
-      uid: attrs.UId,
-      name: attrs.Name || 'Unknown',
-      negatedPins,
-      srcType: tplTypeM ? tplTypeM[1].trim() : null,
-      inputs: new Map(), // pinName -> [{ uid, pin }]
-      powerrailInputs: new Set(),
-    };
-    partsByUid.set(attrs.UId, p);
-    partOrder.push(p);
+
+    if (tagLower === 'access') {
+      accessesByUid.set(attrs.UId, decodeAccessNode(node.full));
+    } else if (tagLower === 'part') {
+      const inner = node.inner;
+      const negatedPins = new Set(
+        [...inner.matchAll(/<Negated\b([^>]*)/gi)]
+          .map((x) => (parseXmlAttrs(x[1]).Name || '').toLowerCase())
+          .filter(Boolean)
+      );
+      const templates = new Map();
+      for (const tm of inner.matchAll(/<TemplateValue\b([^>]*)>([^<]*)<\/TemplateValue>/gi)) {
+        const tAttr = parseXmlAttrs(tm[1]);
+        if (tAttr.Name) templates.set(tAttr.Name.toLowerCase(), tm[2].trim());
+      }
+      let instance = null;
+      const instM = inner.match(/<Instance\b([^>]*)>([\s\S]*?)<\/Instance>/i);
+      if (instM) {
+        const iAttrs = parseXmlAttrs(instM[1]);
+        instance = decodeSymbolComponents(instM[2], iAttrs.Scope || '');
+      }
+      const p = {
+        uid: attrs.UId,
+        kind: 'Part',
+        name: attrs.Name || 'Unknown',
+        negatedPins,
+        templates,
+        srcType: templates.get('srctype') || null,
+        destType: templates.get('desttype') || null,
+        instance,
+        inputs: new Map(), // lowerPin -> [{ uid, pin, isAccess }]
+        outputs: new Map(), // lowerPin -> [{ uid, isAccess: true }]
+        downstream: new Map(), // lowerPin -> [{ uid, pin }]
+        powerrailInputs: new Set(), // lowerPin
+      };
+      partsByUid.set(attrs.UId, p);
+      partOrder.push(p);
+    } else if (tagLower === 'call') {
+      const inner = node.inner;
+      const ciM = inner.match(/<CallInfo\b([^>]*)>([\s\S]*?)<\/CallInfo>/i);
+      const ciAttrs = ciM ? parseXmlAttrs(ciM[1]) : {};
+      const ciInner = ciM ? ciM[2] : inner;
+      let instance = null;
+      const instM = ciInner.match(/<Instance\b([^>]*)>([\s\S]*?)<\/Instance>/i);
+      if (instM) {
+        const iAttrs = parseXmlAttrs(instM[1]);
+        instance = decodeSymbolComponents(instM[2], iAttrs.Scope || 'GlobalVariable');
+      }
+      const parameters = [...ciInner.matchAll(/<Parameter\b([^>]*)/gi)].map((pm) => {
+        const pa = parseXmlAttrs(pm[1]);
+        return {
+          name: pa.Name || '',
+          section: (pa.Section || 'Input').toLowerCase(),
+          type: pa.Type || '',
+        };
+      });
+      const p = {
+        uid: attrs.UId,
+        kind: 'Call',
+        name: ciAttrs.Name || 'Call',
+        blockType: ciAttrs.BlockType || (instance ? 'FB' : 'FC'),
+        instance,
+        parameters,
+        negatedPins: new Set(),
+        templates: new Map(),
+        inputs: new Map(),
+        outputs: new Map(),
+        downstream: new Map(),
+        powerrailInputs: new Set(),
+      };
+      partsByUid.set(attrs.UId, p);
+      partOrder.push(p);
+    }
   }
 
   // Parse <Wire ...>...</Wire>
   const wireRe = /<Wire\b([^>]*)>([\s\S]*?)<\/Wire>/gi;
   let wm;
-  while ((wm = wireRe.exec(flg)) !== null) {
+  while ((wm = wireRe.exec(wiresInner)) !== null) {
     const wInner = wm[2];
     const hasPowerrail = /<Powerrail\s*\/>/i.test(wInner);
     const idents = [...wInner.matchAll(/<IdentCon\b([^>]*)/gi)].map((x) => parseXmlAttrs(x[1]));
     const nameCons = [...wInner.matchAll(/<NameCon\b([^>]*)/gi)].map((x) => parseXmlAttrs(x[1]));
+    const firstIdentIdx = wInner.search(/<IdentCon\b/i);
+    const firstNameConIdx = wInner.search(/<NameCon\b/i);
 
-    // IdentCon -> NameCon (operand into Part pin)
     if (idents.length > 0 && nameCons.length > 0) {
-      for (const nc of nameCons) {
-        const part = partsByUid.get(nc.UId);
-        if (part && nc.Name) {
-          const list = part.inputs.get(nc.Name) || [];
+      const isNameConToIdent = firstNameConIdx >= 0 && firstIdentIdx > firstNameConIdx;
+      if (isNameConToIdent) {
+        const src = nameCons[0];
+        const part = partsByUid.get(src.UId);
+        if (part && src.Name) {
+          const pinKey = src.Name.toLowerCase();
+          const list = part.outputs.get(pinKey) || [];
           for (const ic of idents) list.push({ uid: ic.UId, isAccess: true });
-          part.inputs.set(nc.Name, list);
+          part.outputs.set(pinKey, list);
+        }
+      } else {
+        for (const nc of nameCons) {
+          const part = partsByUid.get(nc.UId);
+          if (part && nc.Name) {
+            const pinKey = nc.Name.toLowerCase();
+            const list = part.inputs.get(pinKey) || [];
+            for (const ic of idents) list.push({ uid: ic.UId, isAccess: true });
+            part.inputs.set(pinKey, list);
+          }
         }
       }
       continue;
@@ -1280,7 +1490,7 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     if (hasPowerrail) {
       for (const nc of nameCons) {
         const part = partsByUid.get(nc.UId);
-        if (part && nc.Name) part.powerrailInputs.add(nc.Name);
+        if (part && nc.Name) part.powerrailInputs.add(nc.Name.toLowerCase());
       }
       continue;
     }
@@ -1288,33 +1498,327 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     // NameCon[0] (source out) -> NameCon[1..n] (target in)
     if (nameCons.length >= 2) {
       const src = nameCons[0];
+      const srcPart = partsByUid.get(src.UId);
       for (let i = 1; i < nameCons.length; i++) {
         const dst = nameCons[i];
         const dstPart = partsByUid.get(dst.UId);
         if (dstPart && dst.Name) {
-          const list = dstPart.inputs.get(dst.Name) || [];
-          list.push({ uid: src.UId, pin: src.Name, isAccess: false });
-          dstPart.inputs.set(dst.Name, list);
+          const dstKey = dst.Name.toLowerCase();
+          const list = dstPart.inputs.get(dstKey) || [];
+          list.push({ uid: src.UId, pin: (src.Name || '').toLowerCase(), isAccess: false });
+          dstPart.inputs.set(dstKey, list);
+        }
+        if (srcPart && src.Name && dst.UId) {
+          const srcKey = src.Name.toLowerCase();
+          const dList = srcPart.downstream.get(srcKey) || [];
+          dList.push({ uid: dst.UId, pin: (dst.Name || '').toLowerCase() });
+          srcPart.downstream.set(srcKey, dList);
         }
       }
     }
   }
 
+  const getPinLinks = (part, ...names) => {
+    for (const n of names) {
+      const res = part.inputs.get(String(n).toLowerCase());
+      if (res && res.length > 0) return res;
+    }
+    return [];
+  };
+  const getOutLinks = (part, ...names) => {
+    for (const n of names) {
+      const res = part.outputs.get(String(n).toLowerCase());
+      if (res && res.length > 0) return res;
+    }
+    return [];
+  };
+  const hasPr = (part, ...names) => names.some((n) => part.powerrailInputs.has(String(n).toLowerCase()));
+
   const symbolsRead = new Set();
   const symbolsWritten = new Set();
   const unfoldedParts = [];
   const foldedUids = new Set();
+  const emittedUids = new Set();
+  const statements = [];
+  const calls = [];
+  const coilWrites = [];
 
-  const resolveOperand = (pinList) => {
-    if (!pinList || !pinList.length) return '?';
-    const first = pinList[0];
+  const TIMER_OPS = new Set(['TON', 'TOF', 'TP', 'TONR']);
+  const COUNTER_OPS = new Set(['CTU', 'CTD', 'CTUD']);
+  const MATH_MAP = { Add: '+', Sub: '-', Mul: '*', Div: '/', Mod: 'MOD' };
+  const CMP_MAP = {
+    Eq: '=',
+    Ne: '<>',
+    Gt: '>',
+    Ge: '>=',
+    Lt: '<',
+    Le: '<=',
+    EQ_Contact: '=',
+    NE_Contact: '<>',
+    GT_Contact: '>',
+    GE_Contact: '>=',
+    LT_Contact: '<',
+    LE_Contact: '<=',
+  };
+
+  const resolveOutAccess = (part, ...pinNames) => {
+    const outLinks = getOutLinks(part, ...pinNames);
+    const inFallback = outLinks.length ? outLinks : getPinLinks(part, ...pinNames);
+    const first = inFallback[0];
+    if (!first || !first.isAccess) return null;
+    const sym = accessesByUid.get(first.uid) || `#uid_${first.uid}`;
+    symbolsWritten.add(sym);
+    return sym;
+  };
+
+  const resolveEnable = (part, ...pinNames) => {
+    if (hasPr(part, ...pinNames)) return null;
+    const links = getPinLinks(part, ...pinNames);
+    if (links.length === 0) return null;
+    if (links.length === 1) return foldBoolExpr(links[0].uid, links[0].pin, new Set());
+    return `(${links.map((l) => foldBoolExpr(l.uid, l.pin, new Set())).join(' OR ')})`;
+  };
+
+  const resolveDataOperand = (part, ...pinNames) => {
+    const links = getPinLinks(part, ...pinNames);
+    if (links.length === 0) return '?';
+    const first = links[0];
     if (first.isAccess) {
       const sym = accessesByUid.get(first.uid) || `#uid_${first.uid}`;
       symbolsRead.add(sym);
       return sym;
     }
-    return foldBoolExpr(first.uid, first.pin, new Set());
+    return foldDataExpr(first.uid, first.pin, new Set());
   };
+
+  function emitTimerBox(part) {
+    foldedUids.add(part.uid);
+    if (emittedUids.has(part.uid)) return;
+    emittedUids.add(part.uid);
+    const op = part.name.toUpperCase();
+    const inst = part.instance || `${op}_UId${part.uid}`;
+    if (part.instance) symbolsWritten.add(part.instance);
+    const inCond = resolveEnable(part, 'in') || 'TRUE';
+    const pt = resolveDataOperand(part, 'pt');
+    const args = [`IN := ${inCond}`];
+    if (op === 'TONR') {
+      const rstCond = resolveEnable(part, 'r') || (getPinLinks(part, 'r').length ? resolveDataOperand(part, 'r') : 'FALSE');
+      args.push(`R := ${rstCond}`);
+    }
+    args.push(`PT := ${pt}`);
+    const etOut = resolveOutAccess(part, 'et');
+    if (etOut) args.push(`ET => ${etOut}`);
+    const tType = part.templates.get('time_type');
+    const tagNote = tType ? `${op}[${tType}]` : op;
+    statements.push(`${inst}(${args.join(', ')}); (* ${tagNote} UId=${part.uid} *)`);
+  }
+
+  function emitCounterBox(part) {
+    foldedUids.add(part.uid);
+    if (emittedUids.has(part.uid)) return;
+    emittedUids.add(part.uid);
+    const op = part.name.toUpperCase();
+    const inst = part.instance || `${op}_UId${part.uid}`;
+    if (part.instance) symbolsWritten.add(part.instance);
+    const args = [];
+    if (op === 'CTU' || op === 'CTUD') {
+      args.push(`CU := ${resolveEnable(part, 'cu') || 'FALSE'}`);
+    }
+    if (op === 'CTD' || op === 'CTUD') {
+      args.push(`CD := ${resolveEnable(part, 'cd') || 'FALSE'}`);
+    }
+    if (op === 'CTU' || op === 'CTUD') {
+      const rLinks = getPinLinks(part, 'r');
+      const rCond = rLinks.length ? (rLinks[0].isAccess ? resolveDataOperand(part, 'r') : resolveEnable(part, 'r')) : 'FALSE';
+      args.push(`R := ${rCond}`);
+    }
+    if (op === 'CTD' || op === 'CTUD') {
+      const ldLinks = getPinLinks(part, 'ld');
+      const ldCond = ldLinks.length ? (ldLinks[0].isAccess ? resolveDataOperand(part, 'ld') : resolveEnable(part, 'ld')) : 'FALSE';
+      args.push(`LD := ${ldCond}`);
+    }
+    args.push(`PV := ${resolveDataOperand(part, 'pv')}`);
+    const cvOut = resolveOutAccess(part, 'cv');
+    if (cvOut) args.push(`CV => ${cvOut}`);
+    if (op === 'CTUD') {
+      const qdOut = resolveOutAccess(part, 'qd');
+      if (qdOut) args.push(`QD => ${qdOut}`);
+    }
+    const vType = part.templates.get('value_type');
+    const tagNote = vType ? `${op}[${vType}]` : op;
+    statements.push(`${inst}(${args.join(', ')}); (* ${tagNote} UId=${part.uid} *)`);
+  }
+
+  function emitBoxStatement(part) {
+    if (emittedUids.has(part.uid)) return;
+    foldedUids.add(part.uid);
+
+    if (part.kind === 'Call') {
+      emittedUids.add(part.uid);
+      const enCond = resolveEnable(part, 'en');
+      const callArgs = [];
+      let retTarget = null;
+      for (const prm of part.parameters) {
+        if (!prm.name) continue;
+        if (prm.section === 'input') {
+          const val = resolveDataOperand(part, prm.name);
+          callArgs.push(`${prm.name} := ${val}`);
+        } else if (prm.section === 'inout') {
+          const val = resolveDataOperand(part, prm.name);
+          symbolsWritten.add(val);
+          callArgs.push(`${prm.name} := ${val}`);
+        } else if (prm.section === 'output') {
+          const outSym = resolveOutAccess(part, prm.name);
+          if (outSym) callArgs.push(`${prm.name} => ${outSym}`);
+        } else if (prm.section === 'return') {
+          retTarget = resolveOutAccess(part, prm.name);
+        }
+      }
+      const targetExpr = part.instance || `"${part.name}"`;
+      const callExpr = `${retTarget ? `${retTarget} := ` : ''}${targetExpr}(${callArgs.join(', ')})`;
+      const note = `Call ${part.blockType} "${part.name}" UId=${part.uid}`;
+      if (enCond) {
+        statements.push(`IF ${enCond} THEN ${callExpr}; END_IF; (* ${note} *)`);
+      } else {
+        statements.push(`${callExpr}; (* ${note} *)`);
+      }
+      calls.push({
+        uid: part.uid,
+        blockType: part.blockType,
+        name: part.name,
+        instance: part.instance || null,
+        argumentCount: callArgs.length,
+      });
+      return;
+    }
+
+    const op = part.name;
+    if (TIMER_OPS.has(op)) {
+      emitTimerBox(part);
+      return;
+    }
+    if (COUNTER_OPS.has(op)) {
+      emitCounterBox(part);
+      return;
+    }
+    if (op === 'Move') {
+      emittedUids.add(part.uid);
+      const enCond = resolveEnable(part, 'en');
+      const inVal = resolveDataOperand(part, 'in');
+      const outPins = [...new Set([...part.outputs.keys(), ...part.inputs.keys()])]
+        .filter((k) => /^out\d*$/i.test(k))
+        .sort((a, b) => Number(a.replace(/\D/g, '') || 1) - Number(b.replace(/\D/g, '') || 1));
+      const targets = [];
+      for (const pk of outPins.length ? outPins : ['out1']) {
+        const sym = resolveOutAccess(part, pk);
+        if (sym) targets.push(sym);
+      }
+      const assignText = targets.length
+        ? targets.map((t) => `${t} := ${inVal};`).join(' ')
+        : `? := ${inVal};`;
+      if (enCond) {
+        statements.push(`IF ${enCond} THEN ${assignText} END_IF; (* Move UId=${part.uid} *)`);
+      } else {
+        statements.push(`${assignText} (* Move UId=${part.uid} *)`);
+      }
+      return;
+    }
+    if (MATH_MAP[op]) {
+      emittedUids.add(part.uid);
+      const enCond = resolveEnable(part, 'en');
+      const inPins = [...part.inputs.keys()]
+        .filter((k) => /^in\d+$/i.test(k))
+        .sort((a, b) => Number(a.slice(2)) - Number(b.slice(2)));
+      const operands = (inPins.length ? inPins : ['in1', 'in2']).map((p) => resolveDataOperand(part, p));
+      const outSym = resolveOutAccess(part, 'out') || '?';
+      const expr = operands.length >= 2 ? `(${operands.join(` ${MATH_MAP[op]} `)})` : operands[0] || '?';
+      const note = part.srcType ? `${op}[${part.srcType}] UId=${part.uid}` : `${op} UId=${part.uid}`;
+      if (enCond) {
+        statements.push(`IF ${enCond} THEN ${outSym} := ${expr}; END_IF; (* ${note} *)`);
+      } else {
+        statements.push(`${outSym} := ${expr}; (* ${note} *)`);
+      }
+      return;
+    }
+    if (op === 'Convert') {
+      emittedUids.add(part.uid);
+      const enCond = resolveEnable(part, 'en');
+      const inVal = resolveDataOperand(part, 'in');
+      const outSym = resolveOutAccess(part, 'out') || '?';
+      const typeTag = part.srcType && part.destType ? `[${part.srcType}->${part.destType}]` : '';
+      const note = `Convert${typeTag} UId=${part.uid}`;
+      if (enCond) {
+        statements.push(`IF ${enCond} THEN ${outSym} := CONVERT(IN := ${inVal}); END_IF; (* ${note} *)`);
+      } else {
+        statements.push(`${outSym} := CONVERT(IN := ${inVal}); (* ${note} *)`);
+      }
+      return;
+    }
+    if (/^(?:Normalize|Norm_X|Scale_X)$/i.test(op)) {
+      emittedUids.add(part.uid);
+      const enCond = resolveEnable(part, 'en');
+      const minV = resolveDataOperand(part, 'min');
+      const valV = resolveDataOperand(part, 'value');
+      const maxV = resolveDataOperand(part, 'max');
+      const outSym = resolveOutAccess(part, 'out') || '?';
+      const fnName = /^scale_x$/i.test(op) ? 'SCALE_X' : 'NORM_X';
+      const typeTag = part.srcType && part.destType ? `[${part.srcType}->${part.destType}]` : '';
+      const note = `${op}${typeTag} UId=${part.uid}`;
+      const expr = `${fnName}(MIN := ${minV}, VALUE := ${valV}, MAX := ${maxV})`;
+      if (enCond) {
+        statements.push(`IF ${enCond} THEN ${outSym} := ${expr}; END_IF; (* ${note} *)`);
+      } else {
+        statements.push(`${outSym} := ${expr}; (* ${note} *)`);
+      }
+    }
+  }
+
+  function foldDataExpr(uid, pin, visiting) {
+    if (visiting.has(uid)) return `/* cycle UId=${uid} */`;
+    const part = partsByUid.get(uid);
+    if (!part) return '?';
+    visiting.add(uid);
+    foldedUids.add(uid);
+
+    if (TIMER_OPS.has(part.name) || COUNTER_OPS.has(part.name)) {
+      emitBoxStatement(part);
+      const inst = part.instance || `${part.name}_UId${part.uid}`;
+      return `${inst}.${String(pin || 'out').toUpperCase()}`;
+    }
+    if (MATH_MAP[part.name]) {
+      const boundOut = resolveOutAccess(part, 'out');
+      if (boundOut) {
+        emitBoxStatement(part);
+        return boundOut;
+      }
+      const inPins = [...part.inputs.keys()]
+        .filter((k) => /^in\d+$/i.test(k))
+        .sort((a, b) => Number(a.slice(2)) - Number(b.slice(2)));
+      const operands = (inPins.length ? inPins : ['in1', 'in2']).map((p) => resolveDataOperand(part, p));
+      emittedUids.add(part.uid);
+      return `(${operands.join(` ${MATH_MAP[part.name]} `)})`;
+    }
+    if (/^(?:Normalize|Norm_X|Scale_X)$/i.test(part.name)) {
+      const boundOut = resolveOutAccess(part, 'out');
+      if (boundOut) {
+        emitBoxStatement(part);
+        return boundOut;
+      }
+      emittedUids.add(part.uid);
+      const fnName = /^scale_x$/i.test(part.name) ? 'SCALE_X' : 'NORM_X';
+      return `${fnName}(MIN := ${resolveDataOperand(part, 'min')}, VALUE := ${resolveDataOperand(part, 'value')}, MAX := ${resolveDataOperand(part, 'max')})`;
+    }
+    if (part.name === 'Convert') {
+      const boundOut = resolveOutAccess(part, 'out');
+      if (boundOut) {
+        emitBoxStatement(part);
+        return boundOut;
+      }
+      emittedUids.add(part.uid);
+      return `CONVERT(IN := ${resolveDataOperand(part, 'in')})`;
+    }
+    return foldBoolExpr(uid, pin, visiting);
+  }
 
   function foldBoolExpr(uid, pin, visiting) {
     if (visiting.has(uid)) return `/* cycle UId=${uid} */`;
@@ -1323,9 +1827,9 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
     visiting.add(uid);
     foldedUids.add(uid);
 
-    const buildInChain = (inCond) => {
-      if (part.powerrailInputs.has('in')) return inCond;
-      const inLinks = part.inputs.get('in') || [];
+    const buildInChain = (inCond, pinNames = ['in']) => {
+      if (hasPr(part, ...pinNames)) return inCond;
+      const inLinks = getPinLinks(part, ...pinNames);
       if (inLinks.length === 0) return inCond;
       const upstream = inLinks
         .filter((l) => !l.isAccess)
@@ -1337,14 +1841,20 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
 
     const op = part.name;
     if (op === 'Contact') {
-      const operand = resolveOperand(part.inputs.get('operand'));
+      const operand = resolveDataOperand(part, 'operand');
       const cond = part.negatedPins.has('operand') ? `NOT ${operand}` : operand;
       return buildInChain(cond);
     }
     if (op === 'PContact' || op === 'NContact') {
-      const operand = resolveOperand(part.inputs.get('operand'));
+      const operand = resolveDataOperand(part, 'operand');
       const edge = op === 'PContact' ? 'R_EDGE' : 'F_EDGE';
       return buildInChain(`${edge}(${operand})`);
+    }
+    if (op === 'PBox' || op === 'NBox' || op === 'PTrig' || op === 'NTrig' || op === 'P_Trig' || op === 'N_Trig') {
+      const mem = resolveDataOperand(part, 'bit', 'operand');
+      if (mem !== '?') symbolsWritten.add(mem);
+      const edge = op.startsWith('P') ? 'R_EDGE' : 'F_EDGE';
+      return buildInChain(`${edge}(mem := ${mem})`);
     }
     if (op === 'O') {
       const terms = [];
@@ -1357,64 +1867,120 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
       }
       return terms.length ? `(${terms.join(' OR ')})` : 'FALSE';
     }
+    if (op === 'A' || op === 'X') {
+      const terms = [];
+      for (const [pinName, links] of part.inputs.entries()) {
+        if (/^in\d+$/i.test(pinName)) {
+          for (const l of links) {
+            if (!l.isAccess) terms.push(foldBoolExpr(l.uid, l.pin, new Set(visiting)));
+          }
+        }
+      }
+      const joinOp = op === 'X' ? ' XOR ' : ' AND ';
+      return terms.length ? `(${terms.join(joinOp)})` : 'TRUE';
+    }
     if (op === 'Not') {
-      const inner = resolveOperand(part.inputs.get('in'));
+      const inner = resolveDataOperand(part, 'in');
       return `NOT (${inner})`;
     }
-    const cmpMap = { Eq: '=', Ne: '<>', Gt: '>', Ge: '>=', Lt: '<', Le: '<=' };
-    if (cmpMap[op]) {
-      const in1 = resolveOperand(part.inputs.get('in1'));
-      const in2 = resolveOperand(part.inputs.get('in2'));
-      return buildInChain(`(${in1} ${cmpMap[op]} ${in2})`);
+    if (CMP_MAP[op]) {
+      const in1 = resolveDataOperand(part, 'in1');
+      const in2 = resolveDataOperand(part, 'in2');
+      return buildInChain(`(${in1} ${CMP_MAP[op]} ${in2})`, ['pre', 'in']);
     }
-    if (op === 'TON' || op === 'TOF' || op === 'TP' || op === 'TONR') {
-      const pt = resolveOperand(part.inputs.get('PT'));
-      const cond = buildInChain('');
-      return `${op}(IN := ${cond || 'TRUE'}, PT := ${pt}).Q`;
+    if (TIMER_OPS.has(op)) {
+      emitTimerBox(part);
+      const inst = part.instance || `${op}_UId${part.uid}`;
+      return `${inst}.${String(pin || 'q').toUpperCase()}`;
+    }
+    if (COUNTER_OPS.has(op)) {
+      emitCounterBox(part);
+      const inst = part.instance || `${op}_UId${part.uid}`;
+      const pName = String(pin || 'q').toUpperCase();
+      return `${inst}.${pName === 'OUT' ? 'Q' : pName}`;
+    }
+    if (part.kind === 'Call' || op === 'Move' || MATH_MAP[op] || op === 'Convert' || /^(?:Normalize|Norm_X|Scale_X)$/i.test(op)) {
+      emitBoxStatement(part);
+      return buildInChain('', ['en']);
+    }
+    if (op.toUpperCase() === 'SR' || op.toUpperCase() === 'RS') {
+      return emitFlipFlopStatement(part);
     }
 
     unfoldedParts.push({ uid: part.uid, name: part.name, reason: `unsupported_expr_part:${part.name}` });
     return `${op}(/* UId=${part.uid} */)`;
   }
 
-  const statements = [];
+  function emitFlipFlopStatement(part) {
+    const opUpper = String(part.name || '').toUpperCase();
+    const opLinks = getPinLinks(part, 'operand');
+    const target = opLinks[0] ? accessesByUid.get(opLinks[0].uid) || '?' : '?';
+    if (emittedUids.has(part.uid)) return target;
+    foldedUids.add(part.uid);
+    emittedUids.add(part.uid);
+    if (target !== '?') symbolsWritten.add(target);
+    if (opUpper === 'SR') {
+      const sCond = resolveEnable(part, 's') || 'FALSE';
+      const r1Links = getPinLinks(part, 'r1');
+      const r1Cond = r1Links.length ? (r1Links[0].isAccess ? resolveDataOperand(part, 'r1') : resolveEnable(part, 'r1')) : 'FALSE';
+      statements.push(`IF ${sCond} THEN ${target} := TRUE; END_IF; IF ${r1Cond} THEN ${target} := FALSE; END_IF; (* SR UId=${part.uid} *)`);
+    } else {
+      const rCond = resolveEnable(part, 'r') || 'FALSE';
+      const s1Links = getPinLinks(part, 's1');
+      const s1Cond = s1Links.length ? (s1Links[0].isAccess ? resolveDataOperand(part, 's1') : resolveEnable(part, 's1')) : 'FALSE';
+      statements.push(`IF ${rCond} THEN ${target} := FALSE; END_IF; IF ${s1Cond} THEN ${target} := TRUE; END_IF; (* RS UId=${part.uid} *)`);
+    }
+    coilWrites.push({ target, kind: opUpper, uid: part.uid, network: unitIdx + 1 });
+    return target;
+  }
+
   for (const part of partOrder) {
+    if (part.kind === 'Call') {
+      emitBoxStatement(part);
+      continue;
+    }
     const op = part.name;
-    if (op === 'Coil' || op === 'SCoil' || op === 'RCoil') {
+    if (op === 'Coil' || op === 'ICoil' || op === 'SCoil' || op === 'RCoil') {
       foldedUids.add(part.uid);
-      const target = accessesByUid.get((part.inputs.get('operand') || [{}])[0].uid) || '?';
+      emittedUids.add(part.uid);
+      const opLinks = getPinLinks(part, 'operand');
+      const target = opLinks[0] ? accessesByUid.get(opLinks[0].uid) || '?' : '?';
       if (target !== '?') symbolsWritten.add(target);
-      const inLinks = part.inputs.get('in') || [];
-      let rhs = part.powerrailInputs.has('in')
+      const inLinks = getPinLinks(part, 'in');
+      let rhs = hasPr(part, 'in')
         ? 'TRUE'
         : inLinks.length === 1
           ? foldBoolExpr(inLinks[0].uid, inLinks[0].pin, new Set())
           : inLinks.length > 1
             ? `(${inLinks.map((l) => foldBoolExpr(l.uid, l.pin, new Set())).join(' OR ')})`
             : 'FALSE';
-      if (part.negatedPins.has('operand')) rhs = `NOT (${rhs})`;
-      if (op === 'Coil') {
+      if (part.negatedPins.has('operand') || op === 'ICoil') rhs = `NOT (${rhs})`;
+      coilWrites.push({ target, kind: op, uid: part.uid, network: unitIdx + 1 });
+      if (op === 'Coil' || op === 'ICoil') {
         statements.push(`${target} := ${rhs}; (* UId=${part.uid} *)`);
       } else if (op === 'SCoil') {
         statements.push(`IF ${rhs} THEN ${target} := TRUE; END_IF; (* S UId=${part.uid} *)`);
       } else {
         statements.push(`IF ${rhs} THEN ${target} := FALSE; END_IF; (* R UId=${part.uid} *)`);
       }
-    } else if (op === 'Move') {
-      foldedUids.add(part.uid);
-      const enLinks = part.inputs.get('en') || [];
-      const enCond = part.powerrailInputs.has('en')
-        ? null
-        : enLinks.length
-          ? foldBoolExpr(enLinks[0].uid, enLinks[0].pin, new Set())
-          : null;
-      const inVal = resolveOperand(part.inputs.get('in'));
-      const outSym = accessesByUid.get((part.inputs.get('out1') || [{}])[0].uid) || '?';
-      if (outSym !== '?') symbolsWritten.add(outSym);
-      if (enCond) {
-        statements.push(`IF ${enCond} THEN ${outSym} := ${inVal}; END_IF; (* Move UId=${part.uid} *)`);
-      } else {
-        statements.push(`${outSym} := ${inVal}; (* Move UId=${part.uid} *)`);
+    } else if (op.toUpperCase() === 'SR' || op.toUpperCase() === 'RS') {
+      emitFlipFlopStatement(part);
+    } else if (
+      op === 'Move' ||
+      MATH_MAP[op] ||
+      op === 'Convert' ||
+      /^(?:Normalize|Norm_X|Scale_X)$/i.test(op) ||
+      TIMER_OPS.has(op) ||
+      COUNTER_OPS.has(op)
+    ) {
+      // Only emit at top-level if NOT solely chained as an intermediate data expression
+      const hasIdentOutput = [...part.outputs.values()].some((arr) => arr && arr.length > 0);
+      const isPureDataChain =
+        (MATH_MAP[op] || op === 'Convert' || /^(?:Normalize|Norm_X|Scale_X)$/i.test(op)) &&
+        !hasIdentOutput &&
+        part.downstream.has('out');
+      if (!isPureDataChain) {
+        emitBoxStatement(part);
       }
     }
   }
@@ -1426,6 +1992,7 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
   }
 
   const lines = [`// Network ${unitIdx + 1}: ${netTitle}`];
+  if (netComment) lines.push(`// ${netComment}`);
   if (statements.length) lines.push(...statements);
   if (unfoldedParts.length) {
     lines.push(`(* WARNING: 未完全折叠元件: ${unfoldedParts.map((u) => `${u.name}#${u.uid}`).join(', ')} *)`);
@@ -1434,11 +2001,14 @@ function decodeFlgNetUnit(unitXml, unitIdx) {
   return {
     network: unitIdx + 1,
     title: netTitle,
+    ...(netComment ? { comment: netComment } : {}),
     kind: 'FlgNet',
     pseudoScl: lines.join('\n'),
     unfoldedParts,
     symbolsRead: [...symbolsRead],
     symbolsWritten: [...symbolsWritten],
+    calls,
+    coilWrites,
   };
 }
 
@@ -1455,16 +2025,20 @@ function decodeSimaticMl(args = {}) {
   const nameM = xml.match(/<AttributeList>[\s\S]*?<Name>([^<]+)<\/Name>/i);
   const langM = xml.match(/<ProgrammingLanguage>([^<]+)<\/ProgrammingLanguage>/i);
   const layoutM = xml.match(/<MemoryLayout>([^<]+)<\/MemoryLayout>/i);
+  const blockTitle = extractMultilingualTextValue(xml, 'Title');
+  const blockComment = extractMultilingualTextValue(xml, 'Comment');
 
   const units = [...xml.matchAll(/<SW\.Blocks\.CompileUnit\b[\s\S]*?<\/SW\.Blocks\.CompileUnit>/gi)];
   const networks = units.map((m, idx) => decodeFlgNetUnit(m[0], idx));
   const unfoldedParts = [];
   const allRead = new Set();
   const allWritten = new Set();
+  const allCalls = [];
   for (const n of networks) {
     for (const u of n.unfoldedParts) unfoldedParts.push({ network: n.network, ...u });
     for (const s of n.symbolsRead) allRead.add(s);
     for (const s of n.symbolsWritten) allWritten.add(s);
+    for (const c of n.calls || []) allCalls.push({ network: n.network, ...c });
   }
 
   return {
@@ -1474,11 +2048,14 @@ function decodeSimaticMl(args = {}) {
     blockKind: blockTypeM ? blockTypeM[1] : 'Unknown',
     programmingLanguage: langM ? langM[1].trim() : 'Unknown',
     memoryLayout: layoutM ? layoutM[1].trim() : 'Unknown',
+    ...(blockTitle ? { blockTitle } : {}),
+    ...(blockComment ? { blockComment } : {}),
     networkCount: networks.length,
     pseudoScl: networks.map((n) => n.pseudoScl).join('\n\n'),
     networks,
     symbolsRead: [...allRead],
     symbolsWritten: [...allWritten],
+    calls: allCalls,
     unfoldedParts,
     warnings: unfoldedParts.length
       ? [`存在 ${unfoldedParts.length} 个未完全折叠的 FlgNet 元件，请人工核对原 XML（不静默丢弃）。`]
@@ -2014,6 +2591,230 @@ function planStationFromIo(args = {}) {
 /* MCP 工具处理器：d_analyze                                           */
 /* ------------------------------------------------------------------ */
 
+function redteamAuditProject(args = {}) {
+  const { items, skipped } = collectAnalyzeFiles(args);
+  if (items.length === 0) {
+    return {
+      ok: false,
+      action: 'redteam_audit',
+      error: 'redteam_audit 未找到可体检的文件或目录（请传 dir / file_path / files / content）。',
+      skipped,
+    };
+  }
+
+  const auditRes = auditPlcCode({ items, files: items, rules: args.rules });
+  const impactRes = analyzeReferencesAndImpact({ files: items, target: args.target });
+
+  const findings = [...((auditRes && auditRes.findings) || [])];
+  const blockCatalog = [];
+  const decodedBlocks = [];
+
+  for (const item of items) {
+    const raw = String(item.content || '').replace(/^\uFEFF/, '');
+    const fmt = detectFormat(item);
+    const blockName = extractBlockHeaderName(raw, fmt, item.path);
+
+    if (fmt === 'xml') {
+      const dec = decodeSimaticMl({ content: raw, file_path: item.path });
+      const isKnowHow = /<IsKnowHowProtected>\s*true\s*<\/IsKnowHowProtected>/i.test(raw);
+      const isStdDb =
+        /GlobalDB/i.test(dec.blockKind || '') && /<MemoryLayout>\s*Standard\s*<\/MemoryLayout>/i.test(raw);
+
+      if (isKnowHow) {
+        findings.push({
+          rule: 'know-how-protected',
+          severity: 'info',
+          file: item.path,
+          block: blockName,
+          line: 1,
+          symbol: blockName,
+          message: `块 "${blockName}" 启用了 Know-How 专有技术保护，无法直接在线重构或无密码覆写。`,
+        });
+      }
+      if (isStdDb) {
+        findings.push({
+          rule: 'standard-access-db',
+          severity: 'info',
+          file: item.path,
+          block: blockName,
+          line: 1,
+          symbol: blockName,
+          message: `全局数据块 "${blockName}" 采用非优化标准访问（Standard），改成员顺序将影响绝对偏移（建议配合 db_layout 核对 HMI/通信绑定）。`,
+        });
+      }
+      if (dec.ok && dec.unfoldedParts && dec.unfoldedParts.length > 0) {
+        findings.push({
+          rule: 'xml-unfolded-parts',
+          severity: 'warning',
+          file: item.path,
+          block: blockName,
+          line: 1,
+          symbol: dec.unfoldedParts.map((u) => `${u.name}#${u.uid}`).join(', '),
+          message: `块 "${blockName}" 存在 ${dec.unfoldedParts.length} 个未完全折叠的 FlgNet 元件，须人工核对原 XML。`,
+        });
+      }
+
+      // Check double-coil or Coil + SCoil/RCoil conflict inside XML networks
+      if (dec.ok && Array.isArray(dec.networks)) {
+        const writeMap = new Map();
+        for (const net of dec.networks) {
+          for (const cw of net.coilWrites || []) {
+            if (!cw.target || cw.target === '?') continue;
+            if (!writeMap.has(cw.target)) writeMap.set(cw.target, []);
+            writeMap.get(cw.target).push(cw);
+          }
+        }
+        for (const [sym, hits] of writeMap.entries()) {
+          const plainCoils = hits.filter((h) => h.kind === 'Coil' || h.kind === 'ICoil');
+          const srCoils = hits.filter((h) => h.kind === 'SCoil' || h.kind === 'RCoil');
+          if (plainCoils.length > 1 || (plainCoils.length >= 1 && srCoils.length >= 1)) {
+            findings.push({
+              rule: 'xml-double-coil',
+              severity: 'warning',
+              file: item.path,
+              block: blockName,
+              line: 1,
+              symbol: sym,
+              message: `LAD 块 "${blockName}" 中符号 ${sym} 存在双线圈/混用 Coil 与 S/R 线圈覆盖风险（网络 ${hits.map((h) => `NW${h.network}:${h.kind}#${h.uid}`).join(', ')}）。`,
+            });
+          }
+        }
+      }
+
+      const graphNode = (impactRes.callGraph && impactRes.callGraph[blockName]) || { calls: [], calledBy: [] };
+      blockCatalog.push({
+        block: blockName,
+        format: 'xml',
+        kind: dec.blockKind || 'Unknown',
+        language: dec.programmingLanguage || 'Unknown',
+        memoryLayout: dec.memoryLayout || 'Unknown',
+        networkCount: dec.networkCount || 0,
+        calls: graphNode.calls,
+        calledBy: graphNode.calledBy,
+        file: item.path,
+      });
+      if (args.include_decoded !== false) {
+        decodedBlocks.push({
+          blockName,
+          file: item.path,
+          kind: dec.blockKind,
+          programmingLanguage: dec.programmingLanguage,
+          networkCount: dec.networkCount,
+          pseudoScl: dec.pseudoScl,
+          unfoldedParts: dec.unfoldedParts,
+        });
+      }
+    } else {
+      const kindM = raw.match(/^\s*(ORGANIZATION_BLOCK|FUNCTION_BLOCK|FUNCTION|DATA_BLOCK|TYPE)\b/im);
+      const kind = kindM ? kindM[1].toUpperCase() : fmt.toUpperCase();
+      if (kind === 'DATA_BLOCK' && /S7_Optimized_Access\s*:=\s*'FALSE'/i.test(raw)) {
+        findings.push({
+          rule: 'standard-access-db',
+          severity: 'info',
+          file: item.path,
+          block: blockName,
+          line: 1,
+          symbol: blockName,
+          message: `全局 DB "${blockName}" 关闭了优化块访问，改动结构需同步核对绝对偏移。`,
+        });
+      }
+      const graphNode = (impactRes.callGraph && impactRes.callGraph[blockName]) || { calls: [], calledBy: [] };
+      blockCatalog.push({
+        block: blockName,
+        format: fmt,
+        kind,
+        language: fmt === 's7dcl' ? 'LAD' : 'SCL',
+        memoryLayout: /S7_Optimized_Access\s*:=\s*'FALSE'/i.test(raw) ? 'Standard' : 'Optimized',
+        networkCount: null,
+        calls: graphNode.calls,
+        calledBy: graphNode.calledBy,
+        file: item.path,
+      });
+    }
+  }
+
+  // Detect orphan FB/FC blocks (only when multi-block directory/set is scanned)
+  if (blockCatalog.length > 1) {
+    for (const blk of blockCatalog) {
+      const isCallableLogic = /^(?:FB|FC|FUNCTION_BLOCK|FUNCTION)$/i.test(blk.kind || '');
+      if (isCallableLogic && (!blk.calledBy || blk.calledBy.length === 0)) {
+        findings.push({
+          rule: 'orphan-block',
+          severity: 'info',
+          file: blk.file,
+          block: blk.block,
+          line: 1,
+          symbol: blk.block,
+          message: `逻辑块 "${blk.block}" (${blk.kind}) 在扫描目录内未被任何 OB/FB/FC 调用，疑似死代码或未接入主循环。`,
+        });
+      }
+    }
+  }
+
+  const sevRank = { error: 0, warning: 1, info: 2 };
+  findings.sort((a, b) => (sevRank[a.severity] ?? 9) - (sevRank[b.severity] ?? 9));
+
+  const errorCount = findings.filter((f) => f.severity === 'error').length;
+  const warningCount = findings.filter((f) => f.severity === 'warning').length;
+  const infoCount = findings.filter((f) => f.severity === 'info').length;
+  const riskLevel = errorCount >= 3 ? 'CRITICAL' : errorCount > 0 ? 'HIGH' : warningCount > 0 ? 'MEDIUM' : 'LOW';
+
+  const mdLines = [
+    '# 存量 PLC 工程离线红队体检报告',
+    '',
+    `- **扫描文件数**: ${items.length}（跳过 ${skipped.length}）`,
+    `- **识别程序块**: ${blockCatalog.length} 个`,
+    `- **综合风险等级**: **${riskLevel}**（Error=${errorCount}, Warning=${warningCount}, Info=${infoCount}）`,
+    '',
+    '## 1. 程序块结构与调用摘要',
+    '',
+    '| 块名 | 类型 | 语言 | 内存布局 | 网络数 | 调用下游 | 被调用方 |',
+    '|---|---|---|---|---|---|---|',
+  ];
+  for (const b of blockCatalog) {
+    mdLines.push(
+      `| ${b.block} | ${b.kind} | ${b.language} | ${b.memoryLayout} | ${b.networkCount ?? '-'} | ${b.calls.join(', ') || '-'} | ${b.calledBy.join(', ') || '-'} |`
+    );
+  }
+  mdLines.push('', '## 2. 符号读写交叉核查', '');
+  mdLines.push(`- **只写未读符号**: ${impactRes.writeOnlySymbols.length} 个${impactRes.writeOnlySymbols.length ? `（${impactRes.writeOnlySymbols.slice(0, 8).map((s) => s.symbol).join(', ')}）` : ''}`);
+  mdLines.push(`- **只读未写符号**: ${impactRes.readWithoutWriteSymbols.length} 个${impactRes.readWithoutWriteSymbols.length ? `（${impactRes.readWithoutWriteSymbols.slice(0, 8).map((s) => s.symbol).join(', ')}）` : ''}`);
+  mdLines.push('', '## 3. 分级隐患与红队审查发现', '');
+  if (findings.length === 0) {
+    mdLines.push('- 未检出静态安全或结构性隐患。');
+  } else {
+    for (const f of findings) {
+      mdLines.push(`- **[${f.severity.toUpperCase()}] \`${f.rule}\`**（块 \`${f.block}\` 第 ${f.line} 行，符号 \`${f.symbol}\`）：${f.message}`);
+    }
+  }
+  mdLines.push('');
+
+  return {
+    ok: true,
+    action: 'redteam_audit',
+    riskLevel,
+    overview: {
+      filesScanned: items.length,
+      filesSkipped: skipped.length,
+      blockCount: blockCatalog.length,
+      errors: errorCount,
+      warnings: warningCount,
+      infos: infoCount,
+      writeOnlyCount: impactRes.writeOnlySymbols.length,
+      readWithoutWriteCount: impactRes.readWithoutWriteSymbols.length,
+    },
+    blockCatalog,
+    callGraph: impactRes.callGraph,
+    writeOnlySymbols: impactRes.writeOnlySymbols,
+    readWithoutWriteSymbols: impactRes.readWithoutWriteSymbols,
+    targetImpact: impactRes.targetImpact,
+    findings,
+    decodedBlocks,
+    summaryMarkdown: mdLines.join('\n'),
+    skipped,
+  };
+}
+
 async function handleAnalyze(args = {}) {
   const action = String(args.action || '').trim().toLowerCase();
   try {
@@ -2022,6 +2823,7 @@ async function handleAnalyze(args = {}) {
     else if (action === 'db_layout') res = computeDbLayout(args);
     else if (action === 'impact') res = analyzeReferencesAndImpact(args);
     else if (action === 'decode_xml') res = decodeSimaticMl(args);
+    else if (action === 'redteam_audit') res = redteamAuditProject(args);
     else if (action === 'cpu_select') res = selectSiemensCpu(args);
     else if (action === 'validate_spec') res = validateProjectSpec(args);
     else if (action === 'preview_lad') res = previewLadCode(args);
@@ -2029,7 +2831,7 @@ async function handleAnalyze(args = {}) {
     else if (action === 'plan_station') res = planStationFromIo(args);
     else {
       return fail(
-        `d_analyze 不支持的 action "${args.action}"。可选：audit | db_layout | impact | decode_xml | cpu_select | validate_spec | preview_lad | validate_io_excel | plan_station`
+        `d_analyze 不支持的 action "${args.action}"。可选：audit | db_layout | impact | decode_xml | redteam_audit | cpu_select | validate_spec | preview_lad | validate_io_excel | plan_station`
       );
     }
     if (res && res.ok === false) {
@@ -2046,6 +2848,7 @@ module.exports = {
   computeDbLayout,
   analyzeReferencesAndImpact,
   decodeSimaticMl,
+  redteamAuditProject,
   selectSiemensCpu,
   validateProjectSpec,
   previewLadCode,

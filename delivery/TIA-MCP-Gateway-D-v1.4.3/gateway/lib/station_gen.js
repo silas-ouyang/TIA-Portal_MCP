@@ -86,42 +86,6 @@ function quotePlcTag(name) {
   return `"${String(name).replace(/"/g, '')}"`;
 }
 
-function normalizeProcessSpec(rawSpec, equipment) {
-  const spec = rawSpec && typeof rawSpec === 'object' ? rawSpec : {};
-  const motors = equipment.motors;
-  const cylinders = equipment.cylinders;
-
-  const defaultFeedMotor = motors[0] ? motors[0].safeId : '';
-  const defaultProcessMotor = motors[1] ? motors[1].safeId : defaultFeedMotor;
-  const defaultClampCyl = cylinders[0] ? cylinders[0].safeId : '';
-  const defaultSortCyl = cylinders[1] ? cylinders[1].safeId : defaultClampCyl;
-
-  const findSafeId = (candidate, list, fallback) => {
-    if (!candidate) return fallback;
-    const hit = list.find(
-      (x) => x.id.toLowerCase() === String(candidate).toLowerCase() || x.safeId.toLowerCase() === String(candidate).toLowerCase()
-    );
-    return hit ? hit.safeId : fallback;
-  };
-
-  const steps = spec.steps && typeof spec.steps === 'object' ? spec.steps : {};
-  return {
-    stationName: String(spec.stationName || spec.projectName || 'AutoLine_S7_1500').trim(),
-    plcName: String(spec.plcName || 'PLC_1').trim(),
-    cpuMlfb: String(spec.cpuMlfb || '6ES7 513-1AM03-0AB0').trim(),
-    cpuVersion: String(spec.cpuVersion || 'V3.1').trim(),
-    plcIp: String(spec.plcIp || '192.168.250.10').trim(),
-    feedTimeMs: Number.isFinite(Number(steps.feedTimeMs)) ? Number(steps.feedTimeMs) : 300,
-    processTimeMs: Number.isFinite(Number(steps.processTimeMs)) ? Number(steps.processTimeMs) : 400,
-    sortTimeMs: Number.isFinite(Number(steps.sortTimeMs)) ? Number(steps.sortTimeMs) : 300,
-    feedMotorId: findSafeId(steps.feedMotor, motors, defaultFeedMotor),
-    processMotorId: findSafeId(steps.processMotor, motors, defaultProcessMotor),
-    clampCylinderId: findSafeId(steps.clampCylinder, cylinders, defaultClampCyl),
-    sortCylinderId: findSafeId(steps.sortCylinder, cylinders, defaultSortCyl),
-    processDescription: String(spec.description || spec.processDescription || '标准产线自动上料、加工夹紧、分拣与批次计数工艺').trim(),
-  };
-}
-
 function assignSafeEquipmentIds(equipment) {
   const used = new Set();
   const alloc = (raw, prefix, idx) => {
@@ -146,6 +110,443 @@ function assignSafeEquipmentIds(equipment) {
   equipment.analogOutputs.forEach((a, i) => {
     a.safeId = alloc(a.id, 'AO', i);
   });
+  equipment.processSensors.forEach((s, i) => {
+    s.safeId = alloc(s.tagName, 'S', i);
+  });
+  equipment.auxOutputs.forEach((o, i) => {
+    o.safeId = alloc(o.tagName, 'Q', i);
+  });
+}
+
+function findEquipmentItem(list, candidate, matchFields = ['id', 'safeId', 'tagName']) {
+  if (!candidate || !Array.isArray(list)) return null;
+  const key = String(candidate).trim().toLowerCase();
+  if (!key) return null;
+  for (const item of list) {
+    for (const f of matchFields) {
+      const val = f === 'tagName' && item.tag ? item.tag.tagName : item[f];
+      if (val && String(val).trim().toLowerCase() === key) return item;
+    }
+  }
+  return null;
+}
+
+function normalizeActionItem(rawAct, equipment, stepNo, errors) {
+  if (!rawAct || typeof rawAct !== 'object') {
+    errors.push(`步 ${stepNo} 动作条目必须是对象。`);
+    return null;
+  }
+  const type = rawAct.type ? String(rawAct.type).trim().toLowerCase() : '';
+  const resolveMotor = (ref) => {
+    const m = findEquipmentItem(equipment.motors, ref, ['id', 'safeId']);
+    if (!m) errors.push(`步 ${stepNo} 引用了未知电机 "${ref}"。`);
+    return m;
+  };
+  const resolveCyl = (ref) => {
+    const c = findEquipmentItem(equipment.cylinders, ref, ['id', 'safeId']);
+    if (!c) errors.push(`步 ${stepNo} 引用了未知气缸 "${ref}"。`);
+    return c;
+  };
+  const resolveAux = (ref) => {
+    const o = findEquipmentItem(equipment.auxOutputs, ref, ['tagName', 'safeId', 'id']);
+    if (!o) errors.push(`步 ${stepNo} 引用了未知辅助输出 "${ref}"。`);
+    return o;
+  };
+
+  if (rawAct.motor_fwd || type === 'motor_fwd') {
+    const m = resolveMotor(rawAct.motor_fwd || rawAct.device || rawAct.target);
+    return m ? { kind: 'motor_fwd', motor: m } : null;
+  }
+  if (rawAct.motor_rev || type === 'motor_rev') {
+    const m = resolveMotor(rawAct.motor_rev || rawAct.device || rawAct.target);
+    return m ? { kind: 'motor_rev', motor: m } : null;
+  }
+  if (rawAct.cyl_ext || type === 'cyl_ext') {
+    const c = resolveCyl(rawAct.cyl_ext || rawAct.device || rawAct.target);
+    return c ? { kind: 'cyl_ext', cylinder: c } : null;
+  }
+  if (rawAct.cyl_ret || type === 'cyl_ret') {
+    const c = resolveCyl(rawAct.cyl_ret || rawAct.device || rawAct.target);
+    return c ? { kind: 'cyl_ret', cylinder: c } : null;
+  }
+  if (rawAct.aux_do || rawAct.aux || type === 'aux_do' || type === 'aux') {
+    const o = resolveAux(rawAct.aux_do || rawAct.aux || rawAct.tag || rawAct.target);
+    return o ? { kind: 'aux_do', aux: o } : null;
+  }
+  errors.push(`步 ${stepNo} 存在不支持的动作格式：${JSON.stringify(rawAct)}`);
+  return null;
+}
+
+function normalizeConditionAtoms(rawWhen, equipment, stepNo, stepDelayMs, errors) {
+  const atoms = [];
+  const pushCond = (cond) => {
+    if (!cond) return;
+    if (cond === 'always' || cond === true) {
+      atoms.push({ kind: 'always' });
+      return;
+    }
+    if (typeof cond !== 'object' || Array.isArray(cond)) {
+      errors.push(`步 ${stepNo} 条件格式无效：${JSON.stringify(cond)}`);
+      return;
+    }
+    if (Array.isArray(cond.all)) {
+      for (const sub of cond.all) pushCond(sub);
+      return;
+    }
+    if (cond.always === true) {
+      atoms.push({ kind: 'always' });
+    }
+    const timerVal = cond.afterMs !== undefined ? cond.afterMs : cond.timerMs;
+    if (timerVal !== undefined && timerVal !== null) {
+      const ms = Number(timerVal);
+      if (!Number.isFinite(ms) || ms < 0) {
+        errors.push(`步 ${stepNo} 延时条件无效：${timerVal}`);
+      } else {
+        atoms.push({ kind: 'timer', ms: Math.round(ms) });
+      }
+    }
+    if (cond.sensor !== undefined) {
+      const s = findEquipmentItem(equipment.processSensors, cond.sensor, ['tagName', 'safeId']);
+      if (!s) {
+        errors.push(`步 ${stepNo} 引用了未知工艺传感器 "${cond.sensor}"。`);
+      } else {
+        atoms.push({ kind: 'sensor', sensor: s, state: cond.state !== false });
+      }
+    }
+    if (cond.cyl_ext_pos !== undefined) {
+      const c = findEquipmentItem(equipment.cylinders, cond.cyl_ext_pos, ['id', 'safeId']);
+      if (!c) {
+        errors.push(`步 ${stepNo} 引用了未知气缸伸出限位 "${cond.cyl_ext_pos}"。`);
+      } else {
+        atoms.push({ kind: 'cyl_ext_pos', cylinder: c, state: cond.state !== false });
+      }
+    }
+    if (cond.cyl_ret_pos !== undefined) {
+      const c = findEquipmentItem(equipment.cylinders, cond.cyl_ret_pos, ['id', 'safeId']);
+      if (!c) {
+        errors.push(`步 ${stepNo} 引用了未知气缸缩回限位 "${cond.cyl_ret_pos}"。`);
+      } else {
+        atoms.push({ kind: 'cyl_ret_pos', cylinder: c, state: cond.state !== false });
+      }
+    }
+    if (cond.motor_running !== undefined) {
+      const m = findEquipmentItem(equipment.motors, cond.motor_running, ['id', 'safeId']);
+      if (!m) {
+        errors.push(`步 ${stepNo} 引用了未知电机运行状态 "${cond.motor_running}"。`);
+      } else {
+        atoms.push({ kind: 'motor_running', motor: m, state: cond.state !== false });
+      }
+    }
+    if (cond.analog !== undefined) {
+      const a = findEquipmentItem(equipment.analogs, cond.analog, ['id', 'safeId', 'tagName']);
+      const op = String(cond.operator || '>=').trim();
+      const val = Number(cond.value);
+      if (!a) {
+        errors.push(`步 ${stepNo} 引用了未知模拟量 "${cond.analog}"。`);
+      } else if (!['==', '<>', '>=', '<=', '>', '<'].includes(op)) {
+        errors.push(`步 ${stepNo} 模拟量比较符无效 "${op}"。`);
+      } else if (!Number.isFinite(val)) {
+        errors.push(`步 ${stepNo} 模拟量比较阈值无效 "${cond.value}"。`);
+      } else {
+        atoms.push({ kind: 'analog', analog: a, operator: op, value: val });
+      }
+    }
+  };
+
+  if (rawWhen !== undefined && rawWhen !== null) {
+    pushCond(rawWhen);
+  } else if (Number.isFinite(Number(stepDelayMs)) && Number(stepDelayMs) > 0) {
+    atoms.push({ kind: 'timer', ms: Math.round(Number(stepDelayMs)) });
+  } else {
+    atoms.push({ kind: 'always' });
+  }
+
+  if (atoms.length === 0) {
+    atoms.push({ kind: 'always' });
+  }
+  return atoms;
+}
+
+function validateAndCompileSequence(seqInput, equipment) {
+  const errors = [];
+  const rawSteps = Array.isArray(seqInput) ? seqInput : seqInput && Array.isArray(seqInput.steps) ? seqInput.steps : [];
+  if (rawSteps.length === 0) {
+    errors.push('工艺步序表至少需要定义 1 个步（steps 不能为空）。');
+    return { ok: false, errors };
+  }
+
+  const seenSteps = new Set();
+  const stepNums = new Set();
+  const parsedRaw = [];
+  const defaultTimeout =
+    seqInput && !Array.isArray(seqInput) && Number.isFinite(Number(seqInput.defaultTimeoutMs))
+      ? Math.round(Number(seqInput.defaultTimeoutMs))
+      : 0;
+
+  for (let i = 0; i < rawSteps.length; i++) {
+    const s = rawSteps[i];
+    if (!s || typeof s !== 'object') {
+      errors.push(`steps[${i}] 必须是对象。`);
+      continue;
+    }
+    const stepNo = Number(s.step);
+    if (!Number.isInteger(stepNo) || stepNo <= 0) {
+      errors.push(`steps[${i}].step (${s.step}) 必须是大于 0 的整数。`);
+      continue;
+    }
+    if (seenSteps.has(stepNo)) {
+      errors.push(`步号 ${stepNo} 重复定义。`);
+      continue;
+    }
+    seenSteps.add(stepNo);
+    stepNums.add(stepNo);
+    parsedRaw.push(s);
+  }
+
+  const startStep =
+    seqInput && !Array.isArray(seqInput) && seqInput.startStep !== undefined
+      ? Number(seqInput.startStep)
+      : parsedRaw[0]
+        ? Number(parsedRaw[0].step)
+        : 10;
+  if (!stepNums.has(startStep)) {
+    errors.push(`起始步 startStep=${startStep} 未在 steps 中定义。`);
+  }
+
+  const compiledSteps = [];
+  for (const s of parsedRaw) {
+    const stepNo = Number(s.step);
+    const timeoutMs =
+      s.timeoutMs !== undefined && s.timeoutMs !== null
+        ? Number(s.timeoutMs)
+        : defaultTimeout > 0
+          ? defaultTimeout
+          : 0;
+    if (!Number.isFinite(timeoutMs) || timeoutMs < 0 || !Number.isInteger(Math.round(timeoutMs))) {
+      errors.push(`步 ${stepNo} timeoutMs (${s.timeoutMs}) 必须是非负整数。`);
+    }
+
+    const actions = [];
+    const motorDir = new Map();
+    const cylDir = new Map();
+    for (const rawAct of Array.isArray(s.actions) ? s.actions : []) {
+      const act = normalizeActionItem(rawAct, equipment, stepNo, errors);
+      if (!act) continue;
+      if (act.kind === 'motor_fwd' || act.kind === 'motor_rev') {
+        const dir = act.kind === 'motor_fwd' ? 'fwd' : 'rev';
+        const prev = motorDir.get(act.motor.safeId);
+        if (prev && prev !== dir) {
+          errors.push(`步 ${stepNo} 对同一电机 "${act.motor.id}" 同时下发了正转和反转冲突指令。`);
+          continue;
+        }
+        if (prev === dir) continue;
+        motorDir.set(act.motor.safeId, dir);
+      } else if (act.kind === 'cyl_ext' || act.kind === 'cyl_ret') {
+        const dir = act.kind === 'cyl_ext' ? 'ext' : 'ret';
+        const prev = cylDir.get(act.cylinder.safeId);
+        if (prev && prev !== dir) {
+          errors.push(`步 ${stepNo} 对同一气缸 "${act.cylinder.id}" 同时下发了伸出和缩回冲突指令。`);
+          continue;
+        }
+        if (prev === dir) continue;
+        cylDir.set(act.cylinder.safeId, dir);
+      }
+      actions.push(act);
+    }
+
+    let rawTransitions = Array.isArray(s.transitions) ? s.transitions : [];
+    if (rawTransitions.length === 0 && s.next !== undefined) {
+      rawTransitions = [{ when: s.when || (s.delayMs ? { timerMs: s.delayMs } : { always: true }), next: s.next }];
+    }
+    if (rawTransitions.length === 0) {
+      errors.push(`步 ${stepNo} 缺少跳转条件/目标步（transitions 或 next）。`);
+    }
+
+    const transitions = [];
+    for (let ti = 0; ti < rawTransitions.length; ti++) {
+      const tr = rawTransitions[ti];
+      if (!tr || typeof tr !== 'object') {
+        errors.push(`步 ${stepNo} transitions[${ti}] 必须是对象。`);
+        continue;
+      }
+      const nextNo = Number(tr.next);
+      if (!Number.isInteger(nextNo) || (nextNo !== 0 && !stepNums.has(nextNo))) {
+        errors.push(`步 ${stepNo} transitions[${ti}].next=${tr.next} 必须是 0 或已定义的步号。`);
+        continue;
+      }
+      const atoms = normalizeConditionAtoms(tr.when, equipment, stepNo, s.delayMs, errors);
+      transitions.push({
+        next: nextNo,
+        atoms,
+        comment: tr.comment ? String(tr.comment).trim() : '',
+      });
+    }
+
+    compiledSteps.push({
+      step: stepNo,
+      name: String(s.name || `步${stepNo}`).trim(),
+      comment: String(s.comment || '').trim(),
+      actions,
+      transitions,
+      delayMs: Number.isFinite(Number(s.delayMs)) && Number(s.delayMs) > 0 ? Math.round(Number(s.delayMs)) : 0,
+      timeoutMs: Number.isFinite(timeoutMs) && timeoutMs > 0 ? Math.round(timeoutMs) : 0,
+      countBatch: Boolean(s.countBatch),
+      legacyTimerParam: s.legacyTimerParam || null,
+    });
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    sequence: {
+      startStep,
+      steps: compiledSteps,
+    },
+  };
+}
+
+function buildLegacySequenceIr(equipment, legacySteps) {
+  const feedTimeMs = Number.isFinite(Number(legacySteps.feedTimeMs)) ? Number(legacySteps.feedTimeMs) : 300;
+  const processTimeMs = Number.isFinite(Number(legacySteps.processTimeMs)) ? Number(legacySteps.processTimeMs) : 400;
+  const sortTimeMs = Number.isFinite(Number(legacySteps.sortTimeMs)) ? Number(legacySteps.sortTimeMs) : 300;
+  const motors = equipment.motors;
+  const cylinders = equipment.cylinders;
+
+  const findSafeId = (candidate, list, fallback) => {
+    if (!candidate) return fallback;
+    const hit = list.find(
+      (x) => x.id.toLowerCase() === String(candidate).toLowerCase() || x.safeId.toLowerCase() === String(candidate).toLowerCase()
+    );
+    return hit ? hit.safeId : fallback;
+  };
+  const feedMotorId = findSafeId(legacySteps.feedMotor, motors, motors[0] ? motors[0].safeId : '');
+  const processMotorId = findSafeId(legacySteps.processMotor, motors, motors[1] ? motors[1].safeId : feedMotorId);
+  const clampCylinderId = findSafeId(legacySteps.clampCylinder, cylinders, cylinders[0] ? cylinders[0].safeId : '');
+  const sortCylinderId = findSafeId(legacySteps.sortCylinder, cylinders, cylinders[1] ? cylinders[1].safeId : clampCylinderId);
+
+  const step10Actions = [];
+  const step20Actions = [];
+  const step30Actions = [];
+  motors.forEach((m, idx) => {
+    const isFeed = m.safeId === feedMotorId;
+    const isProc = m.safeId === processMotorId;
+    if (isFeed || (!isProc && idx % 2 === 0)) step10Actions.push({ kind: 'motor_fwd', motor: m });
+    else step20Actions.push({ kind: 'motor_fwd', motor: m });
+  });
+  cylinders.forEach((c, idx) => {
+    const extAt30 = (c.safeId === sortCylinderId && sortCylinderId !== clampCylinderId) || (idx % 2 !== 0 && c.safeId !== clampCylinderId);
+    if (extAt30) {
+      step30Actions.push({ kind: 'cyl_ext', cylinder: c });
+      step10Actions.push({ kind: 'cyl_ret', cylinder: c });
+    } else {
+      step20Actions.push({ kind: 'cyl_ext', cylinder: c });
+      step30Actions.push({ kind: 'cyl_ret', cylinder: c });
+    }
+  });
+
+  return {
+    feedTimeMs,
+    processTimeMs,
+    sortTimeMs,
+    feedMotorId,
+    processMotorId,
+    clampCylinderId,
+    sortCylinderId,
+    sequence: {
+      startStep: 10,
+      steps: [
+        {
+          step: 10,
+          name: '上料输送',
+          comment: '进料输送电机启动上料定时完成后转移至步20定位加工',
+          actions: step10Actions,
+          transitions: [{ next: 20, atoms: [{ kind: 'timer', ms: feedTimeMs, paramName: '#i_tFeedTime' }], comment: '上料定时完成' }],
+          delayMs: feedTimeMs,
+          timeoutMs: 0,
+          countBatch: false,
+          legacyTimerParam: '#i_tFeedTime',
+        },
+        {
+          step: 20,
+          name: '定位夹紧加工',
+          comment: '夹紧气缸伸出与加工电机运行定时完成后转移至步30出料分拣',
+          actions: step20Actions,
+          transitions: [{ next: 30, atoms: [{ kind: 'timer', ms: processTimeMs, paramName: '#i_tProcessTime' }], comment: '加工定时完成' }],
+          delayMs: processTimeMs,
+          timeoutMs: 0,
+          countBatch: false,
+          legacyTimerParam: '#i_tProcessTime',
+        },
+        {
+          step: 30,
+          name: '分拣出料',
+          comment: '分拣气缸动作并保持定时结束后转移至步40计数',
+          actions: step30Actions,
+          transitions: [{ next: 40, atoms: [{ kind: 'timer', ms: sortTimeMs, paramName: '#i_tSortTime' }], comment: '分拣定时完成' }],
+          delayMs: sortTimeMs,
+          timeoutMs: 0,
+          countBatch: false,
+          legacyTimerParam: '#i_tSortTime',
+        },
+        {
+          step: 40,
+          name: '批次计数与循环',
+          comment: '进入步40时经 PBox 单周期累加批次计数，随后自动返回步10继续下一件节拍',
+          actions: [],
+          transitions: [{ next: 10, atoms: [{ kind: 'always' }], comment: '计数后返回步10循环' }],
+          delayMs: 0,
+          timeoutMs: 0,
+          countBatch: true,
+          legacyTimerParam: null,
+        },
+      ],
+    },
+  };
+}
+
+function normalizeProcessSpec(rawSpec, equipment, excelProcessSequence = null) {
+  const spec = rawSpec && typeof rawSpec === 'object' ? rawSpec : {};
+  const explicitSeq =
+    spec.sequence !== undefined && spec.sequence !== null
+      ? spec.sequence
+      : Array.isArray(spec.steps)
+        ? { steps: spec.steps }
+        : null;
+  const chosenSeq = explicitSeq || (excelProcessSequence && Array.isArray(excelProcessSequence.steps) && excelProcessSequence.steps.length > 0 ? excelProcessSequence : null);
+
+  const base = {
+    stationName: String(spec.stationName || spec.projectName || 'AutoLine_S7_1500').trim(),
+    plcName: String(spec.plcName || 'PLC_1').trim(),
+    cpuMlfb: String(spec.cpuMlfb || '6ES7 513-1AM03-0AB0').trim(),
+    cpuVersion: String(spec.cpuVersion || 'V3.1').trim(),
+    plcIp: String(spec.plcIp || '192.168.250.10').trim(),
+    processDescription: String(spec.description || spec.processDescription || '标准产线自动上料、加工夹紧、分拣与批次计数工艺').trim(),
+  };
+
+  if (chosenSeq) {
+    const compiled = validateAndCompileSequence(chosenSeq, equipment);
+    if (!compiled.ok) {
+      const err = new Error(`工艺步序配置校验失败（${compiled.errors.length} 处）：${compiled.errors.join('；')}`);
+      err.sequenceErrors = compiled.errors;
+      throw err;
+    }
+    return {
+      ...base,
+      sequenceMode: 'custom',
+      feedTimeMs: 300,
+      processTimeMs: 400,
+      sortTimeMs: 300,
+      sequence: compiled.sequence,
+    };
+  }
+
+  const legacySteps = spec.steps && typeof spec.steps === 'object' && !Array.isArray(spec.steps) ? spec.steps : {};
+  const legacyIr = buildLegacySequenceIr(equipment, legacySteps);
+  return {
+    ...base,
+    sequenceMode: 'legacy',
+    ...legacyIr,
+  };
 }
 
 function buildDbStationIoScl(equipment) {
@@ -190,10 +591,10 @@ function buildDbStationIoScl(equipment) {
     lines.push(`      ao_${ao.safeId}_Raw : Int := 0;`);
   }
   equipment.processSensors.forEach((s, idx) => {
-    lines.push(`      di_Proc_${toSafeAsciiId(s.tagName, `S${idx + 1}`)} : Bool := FALSE;`);
+    lines.push(`      di_Proc_${s.safeId || toSafeAsciiId(s.tagName, `S${idx + 1}`)} : Bool := FALSE;`);
   });
   equipment.auxOutputs.forEach((o, idx) => {
-    lines.push(`      do_Aux_${toSafeAsciiId(o.tagName, `Q${idx + 1}`)} : Bool := FALSE;`);
+    lines.push(`      do_Aux_${o.safeId || toSafeAsciiId(o.tagName, `Q${idx + 1}`)} : Bool := FALSE;`);
   });
 
   lines.push('   END_VAR', 'BEGIN', 'END_DATA_BLOCK', '');
@@ -256,6 +657,8 @@ function buildDbStationCtrlScl(equipment) {
     '      bAnyCylFault : Bool := FALSE;',
     '      bAnyAnalogHH : Bool := FALSE;',
     '      bAnyAnalogWireFault : Bool := FALSE;',
+    '      bSeqTimeoutFault : Bool := FALSE;',
+    '      iSeqFaultStep : Int := 0;',
     '      iSeqStep : Int := 0;',
     '      iBatchCount : Int := 0;',
     '      bClearCount : Bool := FALSE;',
@@ -307,6 +710,7 @@ function buildDbHmiAlarmsScl(equipment) {
     '      bAnyFault : Bool := FALSE;',
     '      bEStopTripped : Bool := FALSE;',
     '      bSafetyDiscrepancy : Bool := FALSE;',
+    '      bSeqTimeoutFault : Bool := FALSE;',
   ];
   for (const m of equipment.motors) {
     vars.push(`      bFault_${m.safeId} : Bool := FALSE;`);
@@ -379,7 +783,7 @@ function buildFcIoInputMapScl(equipment, opts = {}) {
     body.push(`        "DB_StationIO".ai_${a.safeId}_Raw := ${quotePlcTag(a.tag.tagName)};`);
   }
   equipment.processSensors.forEach((s, idx) => {
-    body.push(`        "DB_StationIO".di_Proc_${toSafeAsciiId(s.tagName, `S${idx + 1}`)} := ${quotePlcTag(s.tagName)};`);
+    body.push(`        "DB_StationIO".di_Proc_${s.safeId || toSafeAsciiId(s.tagName, `S${idx + 1}`)} := ${quotePlcTag(s.tagName)};`);
   });
 
   body.push('    END_IF;', 'END_FUNCTION', '');
@@ -525,9 +929,13 @@ function buildFcEquipmentCallScl(equipment) {
     '    "DB_StationCtrl".bAnyCylFault := #tempAnyCylFault;',
     '    "DB_StationCtrl".bAnyAnalogHH := #tempAnyAnalogHH;',
     '    "DB_StationCtrl".bAnyAnalogWireFault := #tempAnyAnalogWire;',
+    '    "DB_HMI_Alarms".bSeqTimeoutFault := "DB_StationCtrl".bSeqTimeoutFault;',
+    '    IF "DB_StationCtrl".bSeqTimeoutFault THEN',
+    '        #tempAlarmWord1 := #tempAlarmWord1 OR WORD#16#8000;',
+    '    END_IF;',
     '    "DB_HMI_Alarms".wAlarmWord0 := #tempAlarmWord0;',
     '    "DB_HMI_Alarms".wAlarmWord1 := #tempAlarmWord1;',
-    '    "DB_HMI_Alarms".bAnyFault := (NOT "DB_StationCtrl".bSafetyEnable) OR #tempAnyMotorFault OR #tempAnyCylFault OR #tempAnyAnalogHH OR #tempAnyAnalogWire;',
+    '    "DB_HMI_Alarms".bAnyFault := (NOT "DB_StationCtrl".bSafetyEnable) OR #tempAnyMotorFault OR #tempAnyCylFault OR #tempAnyAnalogHH OR #tempAnyAnalogWire OR "DB_StationCtrl".bSeqTimeoutFault;',
     'END_FUNCTION',
     ''
   );
@@ -578,7 +986,7 @@ function buildFcIoOutputMapScl(equipment) {
     body.push(`    END_IF;`);
   }
   equipment.auxOutputs.forEach((o, idx) => {
-    body.push(`    ${quotePlcTag(o.tagName)} := #tempAllowActuator AND "DB_StationIO".do_Aux_${toSafeAsciiId(o.tagName, `Q${idx + 1}`)};`);
+    body.push(`    ${quotePlcTag(o.tagName)} := #tempAllowActuator AND "DB_StationIO".do_Aux_${o.safeId || toSafeAsciiId(o.tagName, `Q${idx + 1}`)};`);
   });
 
   if (equipment.panel.lampRun) {
@@ -601,7 +1009,7 @@ function buildStationInterlockLadSpec() {
     kind: 'FB',
     dialect: 'v20',
     title: '整站安全联锁、启保停与状态指示功能块（LAD）',
-    comment: '汇总急停、气源、模拟量断线/HH报警及设备故障，执行PBox上升沿防粘连启保停控制',
+    comment: '汇总急停、气源、模拟量断线/HH报警、顺控超时及设备故障，执行PBox上升沿防粘连启保停控制',
     interface: {
       input: {
         i_bSafetyEnable: 'Bool',
@@ -613,6 +1021,7 @@ function buildStationInterlockLadSpec() {
         i_bAnyCylFault: 'Bool',
         i_bAnyAnalogHH: 'Bool',
         i_bAnyAnalogWireFault: 'Bool',
+        i_bSeqTimeoutFault: 'Bool',
       },
       output: {
         o_bProcessInterlockOk: 'Bool',
@@ -645,7 +1054,7 @@ function buildStationInterlockLadSpec() {
       },
       {
         title: 'Network 2: 整站综合故障汇集与指示灯映射',
-        comment: '安全未就绪、通道不同步、电机故障、气缸故障、模拟量HH或断线任一成立即点亮故障灯',
+        comment: '安全未就绪、通道不同步、电机/气缸故障、模拟量HH/断线或顺控超时任一成立即点亮故障灯',
         rungs: [
           {
             start: 'powerrail',
@@ -661,6 +1070,7 @@ function buildStationInterlockLadSpec() {
           { start: 'powerrail', end: 'wFaultSum', steps: [{ contact: '#i_bAnyCylFault' }] },
           { start: 'powerrail', end: 'wFaultSum', steps: [{ contact: '#i_bAnyAnalogHH' }] },
           { start: 'powerrail', end: 'wFaultSum', steps: [{ contact: '#i_bAnyAnalogWireFault' }] },
+          { start: 'powerrail', end: 'wFaultSum', steps: [{ contact: '#i_bSeqTimeoutFault' }] },
           { start: 'wFaultSum', end: null, steps: [{ coil: '#o_bLampFault' }] },
         ],
       },
@@ -679,6 +1089,7 @@ function buildStationInterlockLadSpec() {
               { nc_contact: '#i_bAnyCylFault' },
               { nc_contact: '#i_bAnyAnalogHH' },
               { nc_contact: '#i_bAnyAnalogWireFault' },
+              { nc_contact: '#i_bSeqTimeoutFault' },
               { wire: 'wReadyOut' },
               { coil: '#o_bSystemReady' },
             ],
@@ -695,7 +1106,7 @@ function buildStationInterlockLadSpec() {
       },
       {
         title: 'Network 4: 自动运行启保停控制（PBox 上升沿防粘连）',
-        comment: '启动按钮经 PBox 取沿置位自保持，急停、停止NC或任一设备故障无条件切断',
+        comment: '启动按钮经 PBox 取沿置位自保持，急停、停止NC或任一设备/超时故障无条件切断',
         rungs: [
           {
             start: 'powerrail',
@@ -711,6 +1122,7 @@ function buildStationInterlockLadSpec() {
               { nc_contact: '#i_bAnyCylFault' },
               { nc_contact: '#i_bAnyAnalogHH' },
               { nc_contact: '#i_bAnyAnalogWireFault' },
+              { nc_contact: '#i_bSeqTimeoutFault' },
               { wire: 'wRunOut' },
               { coil: '#statRunLatch' },
             ],
@@ -736,29 +1148,70 @@ function buildStationInterlockLadSpec() {
   };
 }
 
+function collectSeqInterfaceNeeds(equipment, proc) {
+  const sensors = new Map();
+  const cylExtPos = new Map();
+  const cylRetPos = new Map();
+  const motorRun = new Map();
+  const analogs = new Map();
+  const auxDos = new Map();
+
+  for (const st of proc.sequence.steps) {
+    for (const act of st.actions) {
+      if (act.kind === 'aux_do') {
+        auxDos.set(act.aux.safeId, act.aux);
+      }
+    }
+    for (const tr of st.transitions) {
+      for (const atom of tr.atoms) {
+        if (atom.kind === 'sensor') sensors.set(atom.sensor.safeId, atom.sensor);
+        else if (atom.kind === 'cyl_ext_pos') cylExtPos.set(atom.cylinder.safeId, atom.cylinder);
+        else if (atom.kind === 'cyl_ret_pos') cylRetPos.set(atom.cylinder.safeId, atom.cylinder);
+        else if (atom.kind === 'motor_running') motorRun.set(atom.motor.safeId, atom.motor);
+        else if (atom.kind === 'analog') analogs.set(atom.analog.safeId, atom.analog);
+      }
+    }
+  }
+  return { sensors, cylExtPos, cylRetPos, motorRun, analogs, auxDos };
+}
+
 function buildStationSeqLadSpec(equipment, proc) {
+  const needs = collectSeqInterfaceNeeds(equipment, proc);
   const iface = {
     input: {
       i_bSafetyEnable: 'Bool',
       i_bSystemRunning: 'Bool',
       i_bProcessInterlockOk: 'Bool',
       i_bClearCount: 'Bool',
-      i_tFeedTime: 'Time',
-      i_tProcessTime: 'Time',
-      i_tSortTime: 'Time',
+      i_bFaultReset: 'Bool',
     },
-    output: {},
+    output: {
+      o_bSeqTimeoutFault: 'Bool',
+      o_iSeqFaultStep: 'Int',
+    },
     inout: {
       io_iSeqStep: 'Int',
       io_iBatchCount: 'Int',
     },
     static: {
-      statStep40Edge: { type: 'Bool', default: 'FALSE' },
-      tonStep10: 'TON_TIME',
-      tonStep20: 'TON_TIME',
-      tonStep30: 'TON_TIME',
+      statTimeoutFault: { type: 'Bool', default: 'FALSE' },
+      statFaultStep: { type: 'Int', default: '0' },
+    },
+    temp: {
+      tempCurStep: 'Int',
     },
   };
+
+  if (proc.sequenceMode === 'legacy') {
+    iface.input.i_tFeedTime = 'Time';
+    iface.input.i_tProcessTime = 'Time';
+    iface.input.i_tSortTime = 'Time';
+  }
+  for (const s of needs.sensors.values()) iface.input[`i_bProc_${s.safeId}`] = 'Bool';
+  for (const c of needs.cylExtPos.values()) iface.input[`i_bExtPos_${c.safeId}`] = 'Bool';
+  for (const c of needs.cylRetPos.values()) iface.input[`i_bRetPos_${c.safeId}`] = 'Bool';
+  for (const m of needs.motorRun.values()) iface.input[`i_bRunning_${m.safeId}`] = 'Bool';
+  for (const a of needs.analogs.values()) iface.input[`i_rAnalog_${a.safeId}`] = 'Real';
 
   for (const m of equipment.motors) {
     iface.output[`o_bAutoFwd_${m.safeId}`] = 'Bool';
@@ -768,105 +1221,59 @@ function buildStationSeqLadSpec(equipment, proc) {
     iface.output[`o_bAutoExt_${c.safeId}`] = 'Bool';
     iface.output[`o_bAutoRet_${c.safeId}`] = 'Bool';
   }
+  for (const o of needs.auxDos.values()) {
+    iface.output[`o_bAux_${o.safeId}`] = 'Bool';
+  }
 
-  // Note: Reverse step transition order (40 -> 30 -> 20 -> 10 -> 0 -> abort) prevents multi-step cascade in a single scan
+  // Allocate dwell timers (one per unique step/duration), timeout timers, and batch-count edges
+  const dwellTimers = new Map();
+  const getDwellTimerKey = (stepNo, atom) => (atom.paramName ? `s${stepNo}_legacy` : `s${stepNo}_ms${atom.ms}`);
+  const timeoutTimers = [];
+
+  for (const st of proc.sequence.steps) {
+    if (st.countBatch) {
+      iface.static[`statStep${st.step}Edge`] = { type: 'Bool', default: 'FALSE' };
+    }
+    for (const tr of st.transitions) {
+      for (const atom of tr.atoms) {
+        if (atom.kind === 'timer') {
+          const k = getDwellTimerKey(st.step, atom);
+          if (!dwellTimers.has(k)) {
+            const inst = `tonStep_${st.step}${atom.paramName ? '' : `_${atom.ms}ms`}`;
+            iface.static[inst] = 'TON_TIME';
+            let ptExpr = atom.paramName;
+            if (!ptExpr) {
+              const ptVar = `tDwell_${st.step}_${atom.ms}ms`;
+              iface.static[ptVar] = { type: 'Time', default: `T#${atom.ms}ms` };
+              ptExpr = `#${ptVar}`;
+            }
+            dwellTimers.set(k, {
+              step: st.step,
+              inst: `#${inst}`,
+              pt: ptExpr,
+            });
+          }
+        }
+      }
+    }
+    if (st.timeoutMs > 0) {
+      const tInst = `tonTimeout_${st.step}`;
+      const ptVar = `tTimeout_${st.step}`;
+      iface.static[tInst] = 'TON_TIME';
+      iface.static[ptVar] = { type: 'Time', default: `T#${st.timeoutMs}ms` };
+      timeoutTimers.push({ step: st.step, inst: `#${tInst}`, pt: `#${ptVar}` });
+    }
+  }
+
   const networks = [
     {
-      title: 'Network 1: 步 40 批次计数累加与循环复位',
-      comment: '进入步40时经 PBox 单周期累加批次计数，随后自动返回步10继续下一件节拍',
+      title: 'Network 1: 当前步号快照防连跳与批次清零',
+      comment: '每周期先将 io_iSeqStep 快照至 tempCurStep，防止单扫描周期内多步级联连跳；清零信号有效时复位批次计数',
       rungs: [
         {
           start: 'powerrail',
           end: null,
-          steps: [
-            { contact: '#i_bSafetyEnable' },
-            { contact: '#i_bSystemRunning' },
-            { compare: { operator: '==', left: '#io_iSeqStep', right: '40', data_type: 'Int' } },
-            { wire: 'wS40Active' },
-            { p_box: '#statStep40Edge' },
-            { add: { data_type: 'Int', in1: '#io_iBatchCount', in2: '1', out: '#io_iBatchCount' } },
-          ],
-        },
-        {
-          start: 'wS40Active',
-          end: null,
-          steps: [{ move: { in: '10', out: '#io_iSeqStep' } }],
-        },
-      ],
-    },
-    {
-      title: 'Network 2: 步 30 分拣出料定时与转移至步 40',
-      comment: '分拣气缸动作并保持定时结束后转移至步40计数',
-      rungs: [
-        {
-          steps: [
-            { contact: '#i_bSafetyEnable' },
-            { contact: '#i_bSystemRunning' },
-            { compare: { operator: '==', left: '#io_iSeqStep', right: '30', data_type: 'Int' } },
-            { ton: { instance: '#tonStep30', pt: '#i_tSortTime' } },
-            { move: { in: '40', out: '#io_iSeqStep' } },
-          ],
-        },
-      ],
-    },
-    {
-      title: 'Network 3: 步 20 定位夹紧加工定时与转移至步 30',
-      comment: '夹紧气缸伸出与加工电机运行定时完成后转移至步30出料分拣',
-      rungs: [
-        {
-          steps: [
-            { contact: '#i_bSafetyEnable' },
-            { contact: '#i_bSystemRunning' },
-            { compare: { operator: '==', left: '#io_iSeqStep', right: '20', data_type: 'Int' } },
-            { ton: { instance: '#tonStep20', pt: '#i_tProcessTime' } },
-            { move: { in: '30', out: '#io_iSeqStep' } },
-          ],
-        },
-      ],
-    },
-    {
-      title: 'Network 4: 步 10 上料输送定时与转移至步 20',
-      comment: '进料输送电机启动上料定时完成后转移至步20定位加工',
-      rungs: [
-        {
-          steps: [
-            { contact: '#i_bSafetyEnable' },
-            { contact: '#i_bSystemRunning' },
-            { compare: { operator: '==', left: '#io_iSeqStep', right: '10', data_type: 'Int' } },
-            { ton: { instance: '#tonStep10', pt: '#i_tFeedTime' } },
-            { move: { in: '20', out: '#io_iSeqStep' } },
-          ],
-        },
-      ],
-    },
-    {
-      title: 'Network 5: 步 0 待机启动转移与安全急停归零',
-      comment: '系统运行且工艺联锁正常时从步0启动至步10；停机或安全切断时强制清零至步0',
-      rungs: [
-        {
-          start: 'powerrail',
-          end: null,
-          steps: [
-            { contact: '#i_bSafetyEnable' },
-            { contact: '#i_bSystemRunning' },
-            { contact: '#i_bProcessInterlockOk' },
-            { compare: { operator: '==', left: '#io_iSeqStep', right: '0', data_type: 'Int' } },
-            { move: { in: '10', out: '#io_iSeqStep' } },
-          ],
-        },
-        {
-          start: 'powerrail',
-          end: null,
-          steps: [
-            { nc_contact: '#i_bSafetyEnable' },
-            { wire: 'wAbortSeq' },
-            { move: { in: '0', out: '#io_iSeqStep' } },
-          ],
-        },
-        {
-          start: 'powerrail',
-          end: 'wAbortSeq',
-          steps: [{ nc_contact: '#i_bSystemRunning' }],
+          steps: [{ move: { in: '#io_iSeqStep', out: '#tempCurStep' } }],
         },
         {
           start: 'powerrail',
@@ -880,101 +1287,340 @@ function buildStationSeqLadSpec(equipment, proc) {
     },
   ];
 
-  // Single-coil per actuator output (zero double-coil conflicts)
-  equipment.motors.forEach((m, idx) => {
-    const isFeed = m.safeId === proc.feedMotorId;
-    const isProc = m.safeId === proc.processMotorId;
-    const activeSteps = [];
-    if (isFeed) activeSteps.push(10);
-    if (isProc && !isFeed) activeSteps.push(20);
-    if (!isFeed && !isProc) activeSteps.push(idx % 2 === 0 ? 10 : 20);
-    if (activeSteps.length === 0) activeSteps.push(10);
+  const chunkItems = (items, size = 3) => {
+    const out = [];
+    for (let idx = 0; idx < items.length; idx += size) {
+      out.push(items.slice(idx, idx + size));
+    }
+    return out;
+  };
 
-    const wName = `wM_${m.safeId}`;
-    const rungs = [
+  // Pure dwell timer network(s), chunked (<=3 TONs/network) for V20 Simatic SD compatibility
+  const dwellChunks = chunkItems([...dwellTimers.values()], 3);
+  dwellChunks.forEach((chunk, cIdx) => {
+    const suffix = dwellChunks.length > 1 ? ` (${cIdx + 1}/${dwellChunks.length})` : '';
+    networks.push({
+      title: `Network ${networks.length + 1}: 步内延时定时器${suffix}`,
+      comment: '按当前步号驱动步内驻留延时 TON 定时器（仅含纯定时器梯级，兼容 V20 Simatic SD）',
+      rungs: chunk.map((dt) => ({
+        start: 'powerrail',
+        end: null,
+        steps: [
+          { contact: '#i_bSafetyEnable' },
+          { contact: '#i_bSystemRunning' },
+          { nc_contact: '#statTimeoutFault' },
+          { compare: { operator: '==', left: '#tempCurStep', right: String(dt.step), data_type: 'Int' } },
+          { ton: { instance: dt.inst, pt: dt.pt } },
+        ],
+      })),
+    });
+  });
+
+  // Pure timeout timer network(s) & separated fault latch/reset/output networks
+  if (timeoutTimers.length > 0) {
+    const timeoutChunks = chunkItems(timeoutTimers, 3);
+    timeoutChunks.forEach((chunk, cIdx) => {
+      const suffix = timeoutChunks.length > 1 ? ` (${cIdx + 1}/${timeoutChunks.length})` : '';
+      networks.push({
+        title: `Network ${networks.length + 1}: 单步超时监控定时器${suffix}`,
+        comment: '监控关键步驻留超时时间，超时 Q 置位后触发故障锁存',
+        rungs: chunk.map((tt) => ({
+          start: 'powerrail',
+          end: null,
+          steps: [
+            { contact: '#i_bSafetyEnable' },
+            { contact: '#i_bSystemRunning' },
+            { nc_contact: '#statTimeoutFault' },
+            { compare: { operator: '==', left: '#tempCurStep', right: String(tt.step), data_type: 'Int' } },
+            { ton: { instance: tt.inst, pt: tt.pt } },
+          ],
+        })),
+      });
+    });
+
+    const latchRungs = [];
+    for (const tt of timeoutTimers) {
+      const wName = `wTo_${tt.step}`;
+      latchRungs.push(
+        {
+          start: 'powerrail',
+          end: null,
+          steps: [
+            { contact: `${tt.inst}.Q` },
+            { wire: wName },
+            { set_coil: '#statTimeoutFault' },
+          ],
+        },
+        {
+          start: wName,
+          end: null,
+          steps: [{ move: { in: String(tt.step), out: '#statFaultStep' } }],
+        }
+      );
+    }
+    networks.push({
+      title: `Network ${networks.length + 1}: 单步超时故障锁存`,
+      comment: '任一超时监控定时器触发后锁存超时故障并记录故障步号',
+      rungs: latchRungs,
+    });
+  }
+
+  networks.push(
+    {
+      title: `Network ${networks.length + 1}: 单步超时故障复位`,
+      comment: '停机状态下收到故障复位信号时清除超时故障标志与故障步号',
+      rungs: [
+        {
+          start: 'powerrail',
+          end: null,
+          steps: [
+            { contact: '#i_bFaultReset' },
+            { nc_contact: '#i_bSystemRunning' },
+            { wire: 'wRstTo' },
+            { reset_coil: '#statTimeoutFault' },
+          ],
+        },
+        {
+          start: 'wRstTo',
+          end: null,
+          steps: [{ move: { in: '0', out: '#statFaultStep' } }],
+        },
+      ],
+    },
+    {
+      title: `Network ${networks.length + 1}: 超时故障状态输出映射`,
+      comment: '将锁存的超时故障标志与故障步号映射至输出引脚',
+      rungs: [
+        {
+          start: 'powerrail',
+          end: null,
+          steps: [
+            { contact: '#statTimeoutFault' },
+            { coil: '#o_bSeqTimeoutFault' },
+          ],
+        },
+        {
+          start: 'powerrail',
+          end: null,
+          steps: [{ move: { in: '#statFaultStep', out: '#o_iSeqFaultStep' } }],
+        },
+      ],
+    }
+  );
+
+  // Reverse step order (descending step numbers) + #tempCurStep == S AND #io_iSeqStep == S guard prevents single-scan multi-step cascade
+  const stepsDesc = [...proc.sequence.steps].sort((a, b) => b.step - a.step);
+  for (const st of stepsDesc) {
+    const rungs = [];
+    if (st.countBatch) {
+      rungs.push({
+        start: 'powerrail',
+        end: null,
+        steps: [
+          { contact: '#i_bSafetyEnable' },
+          { contact: '#i_bSystemRunning' },
+          { nc_contact: '#statTimeoutFault' },
+          { compare: { operator: '==', left: '#tempCurStep', right: String(st.step), data_type: 'Int' } },
+          { compare: { operator: '==', left: '#io_iSeqStep', right: String(st.step), data_type: 'Int' } },
+          { p_box: `#statStep${st.step}Edge` },
+          { add: { data_type: 'Int', in1: '#io_iBatchCount', in2: '1', out: '#io_iBatchCount' } },
+        ],
+      });
+    }
+
+    for (const tr of st.transitions) {
+      const condSteps = [
+        { contact: '#i_bSafetyEnable' },
+        { contact: '#i_bSystemRunning' },
+        { nc_contact: '#statTimeoutFault' },
+        { compare: { operator: '==', left: '#tempCurStep', right: String(st.step), data_type: 'Int' } },
+        { compare: { operator: '==', left: '#io_iSeqStep', right: String(st.step), data_type: 'Int' } },
+      ];
+      for (const atom of tr.atoms) {
+        if (atom.kind === 'always') continue;
+        if (atom.kind === 'timer') {
+          const dt = dwellTimers.get(getDwellTimerKey(st.step, atom));
+          condSteps.push({ contact: `${dt.inst}.Q` });
+        } else if (atom.kind === 'sensor') {
+          condSteps.push(atom.state ? { contact: `#i_bProc_${atom.sensor.safeId}` } : { nc_contact: `#i_bProc_${atom.sensor.safeId}` });
+        } else if (atom.kind === 'cyl_ext_pos') {
+          condSteps.push(atom.state ? { contact: `#i_bExtPos_${atom.cylinder.safeId}` } : { nc_contact: `#i_bExtPos_${atom.cylinder.safeId}` });
+        } else if (atom.kind === 'cyl_ret_pos') {
+          condSteps.push(atom.state ? { contact: `#i_bRetPos_${atom.cylinder.safeId}` } : { nc_contact: `#i_bRetPos_${atom.cylinder.safeId}` });
+        } else if (atom.kind === 'motor_running') {
+          condSteps.push(atom.state ? { contact: `#i_bRunning_${atom.motor.safeId}` } : { nc_contact: `#i_bRunning_${atom.motor.safeId}` });
+        } else if (atom.kind === 'analog') {
+          condSteps.push({
+            compare: {
+              operator: atom.operator,
+              left: `#i_rAnalog_${atom.analog.safeId}`,
+              right: fmtReal(atom.value),
+              data_type: 'Real',
+            },
+          });
+        }
+      }
+      condSteps.push({ move: { in: String(tr.next), out: '#io_iSeqStep' } });
+      rungs.push({ start: 'powerrail', end: null, steps: condSteps });
+    }
+
+    const targetsDesc = [...new Set(st.transitions.map((t) => `步${t.next}`))].join(' / ');
+    networks.push({
+      title: `Network ${networks.length + 1}: 步 ${st.step} ${st.name}（转移至 ${targetsDesc}）`,
+      comment: st.comment || `执行步 ${st.step} (${st.name}) 条件判别与步序跳转`,
+      rungs,
+    });
+  }
+
+  // Step 0 startup & safety/fault abort network
+  networks.push({
+    title: `Network ${networks.length + 1}: 步 0 待机启动转移与安全故障归零`,
+    comment: `系统运行且工艺联锁正常时从步0启动至步${proc.sequence.startStep}；停机、超时或安全切断时强制清零至步0`,
+    rungs: [
       {
         start: 'powerrail',
         end: null,
         steps: [
           { contact: '#i_bSafetyEnable' },
           { contact: '#i_bSystemRunning' },
-          { compare: { operator: '==', left: '#io_iSeqStep', right: String(activeSteps[0]), data_type: 'Int' } },
-          ...(activeSteps.length > 1 ? [{ wire: wName }] : []),
-          { coil: `#o_bAutoFwd_${m.safeId}` },
+          { nc_contact: '#statTimeoutFault' },
+          { contact: '#i_bProcessInterlockOk' },
+          { compare: { operator: '==', left: '#tempCurStep', right: '0', data_type: 'Int' } },
+          { compare: { operator: '==', left: '#io_iSeqStep', right: '0', data_type: 'Int' } },
+          { move: { in: String(proc.sequence.startStep), out: '#io_iSeqStep' } },
         ],
       },
-    ];
-    for (let s = 1; s < activeSteps.length; s++) {
+      {
+        start: 'powerrail',
+        end: null,
+        steps: [
+          { nc_contact: '#i_bSafetyEnable' },
+          { wire: 'wAbortSeq' },
+          { move: { in: '0', out: '#io_iSeqStep' } },
+        ],
+      },
+      {
+        start: 'powerrail',
+        end: 'wAbortSeq',
+        steps: [{ nc_contact: '#i_bSystemRunning' }],
+      },
+      {
+        start: 'powerrail',
+        end: 'wAbortSeq',
+        steps: [{ contact: '#statTimeoutFault' }],
+      },
+    ],
+  });
+
+  // Invert step actions into single-coil per actuator output maps
+  const motorFwdSteps = new Map(equipment.motors.map((m) => [m.safeId, []]));
+  const motorRevSteps = new Map(equipment.motors.map((m) => [m.safeId, []]));
+  const cylExtSteps = new Map(equipment.cylinders.map((c) => [c.safeId, []]));
+  const cylRetSteps = new Map(equipment.cylinders.map((c) => [c.safeId, []]));
+  const auxSteps = new Map([...needs.auxDos.keys()].map((id) => [id, []]));
+
+  for (const st of proc.sequence.steps) {
+    for (const act of st.actions) {
+      if (act.kind === 'motor_fwd') motorFwdSteps.get(act.motor.safeId).push(st.step);
+      else if (act.kind === 'motor_rev') motorRevSteps.get(act.motor.safeId).push(st.step);
+      else if (act.kind === 'cyl_ext') cylExtSteps.get(act.cylinder.safeId).push(st.step);
+      else if (act.kind === 'cyl_ret') cylRetSteps.get(act.cylinder.safeId).push(st.step);
+      else if (act.kind === 'aux_do') auxSteps.get(act.aux.safeId).push(st.step);
+    }
+  }
+
+  const appendSingleCoilRungs = (rungs, activeSteps, wireTag, outCoil) => {
+    if (!activeSteps || activeSteps.length === 0) {
       rungs.push({
         start: 'powerrail',
-        end: wName,
+        end: null,
         steps: [
           { contact: '#i_bSafetyEnable' },
-          { contact: '#i_bSystemRunning' },
-          { compare: { operator: '==', left: '#io_iSeqStep', right: String(activeSteps[s]), data_type: 'Int' } },
+          { nc_contact: '#i_bSafetyEnable' },
+          { coil: outCoil },
         ],
       });
+      return;
     }
     rungs.push({
       start: 'powerrail',
       end: null,
       steps: [
         { contact: '#i_bSafetyEnable' },
-        { nc_contact: '#i_bSafetyEnable' },
-        { coil: `#o_bAutoRev_${m.safeId}` },
+        { contact: '#i_bSystemRunning' },
+        { nc_contact: '#statTimeoutFault' },
+        { compare: { operator: '==', left: '#io_iSeqStep', right: String(activeSteps[0]), data_type: 'Int' } },
+        ...(activeSteps.length > 1 ? [{ wire: wireTag }] : []),
+        { coil: outCoil },
       ],
     });
+    for (let i = 1; i < activeSteps.length; i++) {
+      rungs.push({
+        start: 'powerrail',
+        end: wireTag,
+        steps: [
+          { contact: '#i_bSafetyEnable' },
+          { contact: '#i_bSystemRunning' },
+          { nc_contact: '#statTimeoutFault' },
+          { compare: { operator: '==', left: '#io_iSeqStep', right: String(activeSteps[i]), data_type: 'Int' } },
+        ],
+      });
+    }
+  };
 
+  for (const m of equipment.motors) {
+    const fwd = motorFwdSteps.get(m.safeId) || [];
+    const rev = motorRevSteps.get(m.safeId) || [];
+    const rungs = [];
+    appendSingleCoilRungs(rungs, fwd, `wMF_${m.safeId}`, `#o_bAutoFwd_${m.safeId}`);
+    appendSingleCoilRungs(rungs, rev, `wMR_${m.safeId}`, `#o_bAutoRev_${m.safeId}`);
     networks.push({
       title: `Network ${networks.length + 1}: 电机 ${m.id} 自动正反转顺控输出`,
-      comment: `由顺控步 ${activeSteps.join('/')} 驱动 ${m.id} 自动运行输出，安全断开时立即失电`,
+      comment: `正转步[${fwd.join('/') || '无'}]、反转步[${rev.join('/') || '无'}]，安全或超时立即失电`,
       rungs,
     });
-  });
+  }
 
-  equipment.cylinders.forEach((c, idx) => {
-    const extStep = c.safeId === proc.sortCylinderId && proc.sortCylinderId !== proc.clampCylinderId ? 30 : idx % 2 === 0 ? 20 : 30;
-    const retStep = extStep === 20 ? 30 : 10;
+  for (const c of equipment.cylinders) {
+    const ext = cylExtSteps.get(c.safeId) || [];
+    const ret = cylRetSteps.get(c.safeId) || [];
+    const rungs = [];
+    appendSingleCoilRungs(rungs, ext, `wCE_${c.safeId}`, `#o_bAutoExt_${c.safeId}`);
+    appendSingleCoilRungs(rungs, ret, `wCR_${c.safeId}`, `#o_bAutoRet_${c.safeId}`);
     networks.push({
       title: `Network ${networks.length + 1}: 气缸 ${c.id} 自动伸出与缩回顺控输出`,
-      comment: `步 ${extStep} 驱动 ${c.id} 伸出，步 ${retStep} 驱动缩回`,
-      rungs: [
-        {
-          start: 'powerrail',
-          end: null,
-          steps: [
-            { contact: '#i_bSafetyEnable' },
-            { contact: '#i_bSystemRunning' },
-            { compare: { operator: '==', left: '#io_iSeqStep', right: String(extStep), data_type: 'Int' } },
-            { coil: `#o_bAutoExt_${c.safeId}` },
-          ],
-        },
-        {
-          start: 'powerrail',
-          end: null,
-          steps: [
-            { contact: '#i_bSafetyEnable' },
-            { contact: '#i_bSystemRunning' },
-            { compare: { operator: '==', left: '#io_iSeqStep', right: String(retStep), data_type: 'Int' } },
-            { coil: `#o_bAutoRet_${c.safeId}` },
-          ],
-        },
-      ],
+      comment: `伸出步[${ext.join('/') || '无'}]、缩回步[${ret.join('/') || '无'}]，安全或超时立即失电`,
+      rungs,
     });
-  });
+  }
 
+  if (needs.auxDos.size > 0) {
+    const rungs = [];
+    for (const o of needs.auxDos.values()) {
+      const stepsList = auxSteps.get(o.safeId) || [];
+      appendSingleCoilRungs(rungs, stepsList, `wAux_${o.safeId}`, `#o_bAux_${o.safeId}`);
+    }
+    networks.push({
+      title: `Network ${networks.length + 1}: 工艺辅助输出顺控驱动`,
+      comment: '按工艺步序单线圈驱动辅助指示/润滑/握手等数字量输出',
+      rungs,
+    });
+  }
+
+  const seqDesc = proc.sequence.steps.map((s) => `步${s.step}${s.name}`).join('→');
   return {
     name: 'FB_StationSeq_LAD',
     kind: 'FB',
     dialect: 'v20',
     title: '整站自动工艺顺控状态机功能块（LAD）',
-    comment: '执行步0待机→步10上料→步20加工→步30分拣→步40计数循环，异常与急停立即复位归零',
+    comment: `通用工艺步序表驱动（${seqDesc}），含单步超时保护与倒序防连跳`,
     interface: iface,
     networks,
   };
 }
 
 function buildMainOb1LadSpec(equipment, proc) {
+  const needs = collectSeqInterfaceNeeds(equipment, proc);
   const interlockOutputs = {
     o_bProcessInterlockOk: '"DB_StationCtrl".bProcessInterlockOk',
     o_bSystemReady: '"DB_StationCtrl".bSystemReady',
@@ -985,7 +1631,38 @@ function buildMainOb1LadSpec(equipment, proc) {
     o_bLampReady: '"DB_StationIO".do_LampReady',
   };
 
-  const seqOutputs = {};
+  const seqInputs = {
+    i_bSafetyEnable: '"DB_StationCtrl".bSafetyEnable',
+    i_bSystemRunning: '"DB_StationCtrl".bSystemRunning',
+    i_bProcessInterlockOk: '"DB_StationCtrl".bProcessInterlockOk',
+    i_bClearCount: '"DB_StationCtrl".bClearCount',
+    i_bFaultReset: '"DB_StationIO".di_FaultResetBtn',
+  };
+  if (proc.sequenceMode === 'legacy') {
+    seqInputs.i_tFeedTime = `T#${proc.feedTimeMs}ms`;
+    seqInputs.i_tProcessTime = `T#${proc.processTimeMs}ms`;
+    seqInputs.i_tSortTime = `T#${proc.sortTimeMs}ms`;
+  }
+  for (const s of needs.sensors.values()) {
+    seqInputs[`i_bProc_${s.safeId}`] = `"DB_StationIO".di_Proc_${s.safeId}`;
+  }
+  for (const c of needs.cylExtPos.values()) {
+    seqInputs[`i_bExtPos_${c.safeId}`] = `"DB_StationCtrl".bExtPos_${c.safeId}`;
+  }
+  for (const c of needs.cylRetPos.values()) {
+    seqInputs[`i_bRetPos_${c.safeId}`] = `"DB_StationCtrl".bRetPos_${c.safeId}`;
+  }
+  for (const m of needs.motorRun.values()) {
+    seqInputs[`i_bRunning_${m.safeId}`] = `"DB_StationCtrl".bRunning_${m.safeId}`;
+  }
+  for (const a of needs.analogs.values()) {
+    seqInputs[`i_rAnalog_${a.safeId}`] = `"DB_StationCtrl".rScaled_${a.safeId}`;
+  }
+
+  const seqOutputs = {
+    o_bSeqTimeoutFault: '"DB_StationCtrl".bSeqTimeoutFault',
+    o_iSeqFaultStep: '"DB_StationCtrl".iSeqFaultStep',
+  };
   for (const m of equipment.motors) {
     seqOutputs[`o_bAutoFwd_${m.safeId}`] = `"DB_StationCtrl".bAutoFwd_${m.safeId}`;
     seqOutputs[`o_bAutoRev_${m.safeId}`] = `"DB_StationCtrl".bAutoRev_${m.safeId}`;
@@ -993,6 +1670,9 @@ function buildMainOb1LadSpec(equipment, proc) {
   for (const c of equipment.cylinders) {
     seqOutputs[`o_bAutoExt_${c.safeId}`] = `"DB_StationCtrl".bAutoExt_${c.safeId}`;
     seqOutputs[`o_bAutoRet_${c.safeId}`] = `"DB_StationCtrl".bAutoRet_${c.safeId}`;
+  }
+  for (const o of needs.auxDos.values()) {
+    seqOutputs[`o_bAux_${o.safeId}`] = `"DB_StationIO".do_Aux_${o.safeId}`;
   }
 
   return {
@@ -1059,7 +1739,7 @@ function buildMainOb1LadSpec(equipment, proc) {
       },
       {
         title: 'Network 3: 整站工艺联锁、启保停与状态灯控制',
-        comment: '梯形图汇总设备故障与安全使能，执行启保停与现场指示灯输出',
+        comment: '梯形图汇总设备故障、顺控超时与安全使能，执行启保停与现场指示灯输出',
         rungs: [
           {
             steps: [
@@ -1077,6 +1757,7 @@ function buildMainOb1LadSpec(equipment, proc) {
                     i_bAnyCylFault: '"DB_StationCtrl".bAnyCylFault',
                     i_bAnyAnalogHH: '"DB_StationCtrl".bAnyAnalogHH',
                     i_bAnyAnalogWireFault: '"DB_StationCtrl".bAnyAnalogWireFault',
+                    i_bSeqTimeoutFault: '"DB_StationCtrl".bSeqTimeoutFault',
                   },
                   outputs: interlockOutputs,
                 },
@@ -1087,7 +1768,7 @@ function buildMainOb1LadSpec(equipment, proc) {
       },
       {
         title: 'Network 4: 自动工艺顺控状态机调度',
-        comment: '梯形图执行上料、夹紧加工、分拣及批次计数循环节拍',
+        comment: '梯形图执行工艺步序状态机、条件分支、单步超时保护与批次计数循环节拍',
         rungs: [
           {
             steps: [
@@ -1095,15 +1776,7 @@ function buildMainOb1LadSpec(equipment, proc) {
               {
                 call: {
                   instance: '"IDB_StationSeq"',
-                  inputs: {
-                    i_bSafetyEnable: '"DB_StationCtrl".bSafetyEnable',
-                    i_bSystemRunning: '"DB_StationCtrl".bSystemRunning',
-                    i_bProcessInterlockOk: '"DB_StationCtrl".bProcessInterlockOk',
-                    i_bClearCount: '"DB_StationCtrl".bClearCount',
-                    i_tFeedTime: `T#${proc.feedTimeMs}ms`,
-                    i_tProcessTime: `T#${proc.processTimeMs}ms`,
-                    i_tSortTime: `T#${proc.sortTimeMs}ms`,
-                  },
+                  inputs: seqInputs,
                   inouts: {
                     io_iSeqStep: '"DB_StationCtrl".iSeqStep',
                     io_iBatchCount: '"DB_StationCtrl".iBatchCount',
@@ -1196,6 +1869,7 @@ function buildHmiAlarmTable(equipment, dbLayoutRes) {
 
   pushAlarm('bEStopTripped', '急停回路已触发或安全门未关闭，整站停机', 'Critical');
   pushAlarm('bSafetyDiscrepancy', '急停双通道输入不同步/触点粘连故障', 'Critical');
+  pushAlarm('bSeqTimeoutFault', '顺控单步动作超时故障（请检查到位传感器/执行器并复位）', 'Alarm');
   for (const m of equipment.motors) {
     pushAlarm(`bFault_${m.safeId}`, `电机 ${m.id} 故障（热过载/反馈超时/急停）`, 'Alarm');
   }
@@ -1254,7 +1928,7 @@ function planHardwareModules(entries = []) {
   };
 
   return [
-    ...coverRange(diBytes, 4, 'DI32', 'Input', ['6ES7 521-1BL10-0AA0', '6ES7 521-1BL00-0AB0', '6ES7 521-1BH10-0AA0']),
+    ...coverRange(diBytes, 4, 'DI32', 'Input', ['6ES7 521-1BL00-0AB0', '6ES7 521-1BL10-0AA0', '6ES7 521-1BL01-0AB0']),
     ...coverRange(dqBytes, 4, 'DQ32', 'Output', ['6ES7 522-1BL10-0AA0', '6ES7 522-1BL01-0AB0', '6ES7 522-1BL00-0AB0']),
     ...coverRange(aiBytes, 16, 'AI8', 'Input', ['6ES7 531-7KF00-0AB0', '6ES7 531-7QF00-0AB0', '6ES7 531-7NF00-0AB0']),
     ...coverRange(aoBytes, 8, 'AQ4', 'Output', ['6ES7 532-5HD00-0AB0', '6ES7 532-5NB00-0AB0', '6ES7 532-5HF00-0AB0']),
@@ -1361,6 +2035,51 @@ function generateStationVerifyHarness(blueprint) {
     const midRaw = Math.round((a.rawMin + a.rawMax) / 2);
     initNormalInputs.push(`        "DB_StationIO".ai_${a.safeId}_Raw := ${midRaw};`);
   }
+  const resetProcessSensorsLines = equipment.processSensors.map(
+    (s) => `        "DB_StationIO".di_Proc_${s.safeId} := FALSE;`
+  );
+  initNormalInputs.push(...resetProcessSensorsLines);
+
+  const isCustomSeq = proc.sequenceMode === 'custom';
+  const branchStep = isCustomSeq ? proc.sequence.steps.find((s) => s.transitions.length >= 2) : null;
+  const branchTargetB = branchStep ? branchStep.transitions[1].next : null;
+  const timeoutStep = isCustomSeq ? proc.sequence.steps.find((s) => s.timeoutMs > 0) : null;
+  const totalCases = 7 + (branchStep ? 1 : 0) + (timeoutStep ? 1 : 0);
+
+  const buildStepSensorSimBlock = (indent, branchOverrides = {}, skipStep = null) => {
+    if (!isCustomSeq || equipment.processSensors.length === 0) return [];
+    const out = [`${indent}IF #statStepScans >= 2 THEN`, `${indent}    CASE "DB_StationCtrl".iSeqStep OF`];
+    for (const st of proc.sequence.steps) {
+      if (skipStep !== null && st.step === skipStep) continue;
+      const trIdx = branchOverrides[st.step] !== undefined ? branchOverrides[st.step] : 0;
+      const tr = st.transitions[trIdx] || st.transitions[0];
+      if (!tr) continue;
+      const sensorAtoms = tr.atoms.filter((a) => a.kind === 'sensor');
+      if (sensorAtoms.length === 0) continue;
+      out.push(`${indent}        ${st.step}:`);
+      for (const sa of sensorAtoms) {
+        out.push(`${indent}            "DB_StationIO".di_Proc_${sa.sensor.safeId} := ${sa.state ? 'TRUE' : 'FALSE'};`);
+      }
+    }
+    out.push(`${indent}        ELSE`);
+    for (const s of equipment.processSensors) {
+      out.push(`${indent}            "DB_StationIO".di_Proc_${s.safeId} := FALSE;`);
+    }
+    out.push(`${indent}    END_CASE;`);
+    out.push(`${indent}ELSE`);
+    for (const s of equipment.processSensors) {
+      out.push(`${indent}    "DB_StationIO".di_Proc_${s.safeId} := FALSE;`);
+    }
+    out.push(`${indent}END_IF;`);
+    return out;
+  };
+
+  const sumStepDelaysMs = proc.sequence.steps.reduce((acc, st) => {
+    const tr0 = st.transitions[0];
+    const tAtom = tr0 ? tr0.atoms.find((a) => a.kind === 'timer') : null;
+    return acc + (tAtom ? tAtom.ms : 120);
+  }, 0);
+  const autoCycleBudgetMs = isCustomSeq ? Math.max(1500, sumStepDelaysMs + 1200) : proc.feedTimeMs + proc.processTimeMs + proc.sortTimeMs + 800;
 
   // Simulate physical feedback/limit tracking during Case 3 automatic run
   const simAutoFeedback = [];
@@ -1388,6 +2107,146 @@ function generateStationVerifyHarness(blueprint) {
   const a0HhRaw = a0 ? Math.round(a0.rawMax - (a0.rawMax - a0.rawMin) * 0.01) : 27300;
   const a0Tol = a0 ? Math.max(0.5, Math.abs(a0.engMax - a0.engMin) * 0.02) : 1.0;
 
+  const afterCase3Setup = branchStep
+    ? ['                "DB_StationIO".di_StopBtnNC := FALSE;', '                #statWaitIn := TRUE;', '                #statWaitPt := T#60ms;', '                #statState := 80;']
+    : timeoutStep
+      ? ['                "DB_StationIO".di_StopBtnNC := FALSE;', '                #statWaitIn := TRUE;', '                #statWaitPt := T#60ms;', '                #statState := 90;']
+      : [...(m0 ? [`                "DB_StationIO".di_${m0.safeId}_OverloadNC := FALSE;`] : []), '                #statWaitIn := TRUE;', '                #statWaitPt := T#80ms;', '                #statState := 40;'];
+
+  const afterBranchSetup = timeoutStep
+    ? ['                "DB_StationIO".di_StopBtnNC := FALSE;', '                #statWaitIn := TRUE;', '                #statWaitPt := T#60ms;', '                #statState := 90;']
+    : [...(m0 ? [`                "DB_StationIO".di_${m0.safeId}_OverloadNC := FALSE;`] : []), '                #statWaitIn := TRUE;', '                #statWaitPt := T#80ms;', '                #statState := 40;'];
+
+  const case8Blocks = branchStep
+    ? [
+        '        80: // Case 8a: 停机归零准备执行条件分支路径 B 测试',
+        '            "DB_TestSummary".currentCaseIndex := 8;',
+        '            "DB_TestSummary".currentStepIndex := 1;',
+        '            IF #tempDoneWait THEN',
+        '                #statWaitTmr(IN := FALSE, PT := T#1ms);',
+        '                #statWaitIn := FALSE;',
+        '                "DB_StationIO".di_StopBtnNC := TRUE;',
+        '                "DB_StationIO".di_StartBtn := TRUE;',
+        '                #statSeenBranchB := FALSE;',
+        '                #statBaseCount := "DB_StationCtrl".iBatchCount;',
+        ...resetProcessSensorsLines.map((l) => '        ' + l),
+        '                #statWaitIn := TRUE;',
+        `                #statWaitPt := T#${autoCycleBudgetMs}ms;`,
+        '                #statState := 81;',
+        '            END_IF;',
+        '',
+        `        81: // Case 8b: 驱动步 ${branchStep.step} 分支条件走目标步 ${branchTargetB} 并完成批次计数`,
+        '            "DB_TestSummary".currentStepIndex := 2;',
+        ...simAutoFeedback,
+        ...buildStepSensorSimBlock('            ', { [branchStep.step]: 1 }),
+        `            IF "DB_StationCtrl".iSeqStep = ${branchTargetB} THEN`,
+        '                #statSeenBranchB := TRUE;',
+        '            END_IF;',
+        '            IF #tempDoneWait OR (#statSeenBranchB AND ("DB_StationCtrl".iBatchCount > #statBaseCount)) THEN',
+        '                #statWaitTmr(IN := FALSE, PT := T#1ms);',
+        '                #statWaitIn := FALSE;',
+        '                "DB_StationIO".di_StartBtn := FALSE;',
+        '                "DB_TestSummary".totalStepsExecuted := "DB_TestSummary".totalStepsExecuted + 1;',
+        '                "DB_TestSummary".executedCases := "DB_TestSummary".executedCases + 1;',
+        '                IF #statSeenBranchB AND ("DB_StationCtrl".iBatchCount > #statBaseCount) THEN',
+        '                    "DB_TestSummary".passedCases := "DB_TestSummary".passedCases + 1;',
+        '                ELSE',
+        '                    "DB_TestSummary".failedCases := "DB_TestSummary".failedCases + 1;',
+        '                    "DB_TestSummary".failedStepsCount := "DB_TestSummary".failedStepsCount + 1;',
+        '                    IF "DB_TestSummary".firstFailCase = 0 THEN',
+        '                        "DB_TestSummary".firstFailCase := 8;',
+        '                        "DB_TestSummary".firstFailStep := 2;',
+        '                        "DB_TestSummary".firstFailActualDInt := INT_TO_DINT("DB_StationCtrl".iSeqStep);',
+        `                        "DB_TestSummary".firstFailExpectedDInt := ${branchTargetB};`,
+        '                    END_IF;',
+        '                END_IF;',
+        ...afterBranchSetup,
+        '            END_IF;',
+        '',
+      ]
+    : [];
+
+  const timeoutWithholdLines = timeoutStep
+    ? timeoutStep.transitions[0].atoms
+        .filter((a) => a.kind === 'sensor')
+        .map((sa) => `                "DB_StationIO".di_Proc_${sa.sensor.safeId} := ${sa.state ? 'FALSE' : 'TRUE'};`)
+    : [];
+  const case9Blocks = timeoutStep
+    ? [
+        `        90: // Case 9a: 停机归零准备验证步 ${timeoutStep.step} 单步超时保护 (${timeoutStep.timeoutMs}ms)`,
+        '            "DB_TestSummary".currentCaseIndex := 9;',
+        '            "DB_TestSummary".currentStepIndex := 1;',
+        '            IF #tempDoneWait THEN',
+        '                #statWaitTmr(IN := FALSE, PT := T#1ms);',
+        '                #statWaitIn := FALSE;',
+        '                "DB_StationIO".di_StopBtnNC := TRUE;',
+        '                "DB_StationIO".di_StartBtn := TRUE;',
+        ...resetProcessSensorsLines.map((l) => '        ' + l),
+        '                #statWaitIn := TRUE;',
+        `                #statWaitPt := T#${timeoutStep.timeoutMs + 1500}ms;`,
+        '                #statState := 91;',
+        '            END_IF;',
+        '',
+        `        91: // Case 9b: 到达步 ${timeoutStep.step} 后阻断转移条件等待单步超时跳闸`,
+        '            "DB_TestSummary".currentStepIndex := 2;',
+        `            IF "DB_StationCtrl".iSeqStep <> ${timeoutStep.step} THEN`,
+        ...simAutoFeedback.map((l) => '    ' + l),
+        ...buildStepSensorSimBlock('                ', {}, timeoutStep.step),
+        '            ELSE',
+        ...timeoutWithholdLines,
+        '            END_IF;',
+        '            IF #tempDoneWait OR "DB_StationCtrl".bSeqTimeoutFault THEN',
+        '                #statWaitTmr(IN := FALSE, PT := T#1ms);',
+        '                #statWaitIn := FALSE;',
+        '                "DB_StationIO".di_StartBtn := FALSE;',
+        '                #statWaitIn := TRUE;',
+        '                #statWaitPt := T#60ms;',
+        '                #statState := 92;',
+        '            END_IF;',
+        '',
+        '        92: // Case 9c: 验证超时故障步号锁存、停机切断输出与 HMI 报警同步',
+        '            "DB_TestSummary".currentStepIndex := 3;',
+        '            IF #tempDoneWait THEN',
+        '                #statWaitTmr(IN := FALSE, PT := T#1ms);',
+        '                #statWaitIn := FALSE;',
+        '                "DB_TestSummary".totalStepsExecuted := "DB_TestSummary".totalStepsExecuted + 1;',
+        `                #statCasePass := "DB_StationCtrl".bSeqTimeoutFault AND ("DB_StationCtrl".iSeqFaultStep = ${timeoutStep.step}) AND (NOT "DB_StationCtrl".bSystemRunning) AND ("DB_StationCtrl".iSeqStep = 0) AND "DB_HMI_Alarms".bSeqTimeoutFault AND (${allMotorOffExpr}) AND (${allCylOffExpr});`,
+        '                "DB_StationIO".di_FaultResetBtn := TRUE;',
+        ...resetProcessSensorsLines.map((l) => '        ' + l),
+        '                #statWaitIn := TRUE;',
+        '                #statWaitPt := T#60ms;',
+        '                #statState := 93;',
+        '            END_IF;',
+        '',
+        '        93: // Case 9d: 验证故障复位后超时故障标志与故障步号清零',
+        '            "DB_TestSummary".currentStepIndex := 4;',
+        '            IF #tempDoneWait THEN',
+        '                #statWaitTmr(IN := FALSE, PT := T#1ms);',
+        '                #statWaitIn := FALSE;',
+        '                "DB_StationIO".di_FaultResetBtn := FALSE;',
+        '                "DB_TestSummary".totalStepsExecuted := "DB_TestSummary".totalStepsExecuted + 1;',
+        '                "DB_TestSummary".executedCases := "DB_TestSummary".executedCases + 1;',
+        '                IF #statCasePass AND (NOT "DB_StationCtrl".bSeqTimeoutFault) AND ("DB_StationCtrl".iSeqFaultStep = 0) AND (NOT "DB_HMI_Alarms".bSeqTimeoutFault) THEN',
+        '                    "DB_TestSummary".passedCases := "DB_TestSummary".passedCases + 1;',
+        '                ELSE',
+        '                    "DB_TestSummary".failedCases := "DB_TestSummary".failedCases + 1;',
+        '                    "DB_TestSummary".failedStepsCount := "DB_TestSummary".failedStepsCount + 1;',
+        '                    IF "DB_TestSummary".firstFailCase = 0 THEN',
+        '                        "DB_TestSummary".firstFailCase := 9;',
+        '                        "DB_TestSummary".firstFailStep := 4;',
+        '                        "DB_TestSummary".firstFailActualDInt := INT_TO_DINT("DB_StationCtrl".iSeqFaultStep);',
+        `                        "DB_TestSummary".firstFailExpectedDInt := ${timeoutStep.step};`,
+        '                    END_IF;',
+        '                END_IF;',
+        ...(m0 ? [`                "DB_StationIO".di_${m0.safeId}_OverloadNC := FALSE;`] : []),
+        '                #statWaitIn := TRUE;',
+        '                #statWaitPt := T#80ms;',
+        '                #statState := 40;',
+        '            END_IF;',
+        '',
+      ]
+    : [];
+
   const fbVerify = [
     'FUNCTION_BLOCK "FB_StationVerify"',
     "{ S7_Optimized_Access := 'TRUE' }",
@@ -1404,6 +2263,10 @@ function generateStationVerifyHarness(blueprint) {
     '      statResetOld : Bool := FALSE;',
     '      statSeenMotorRun : Bool := FALSE;',
     '      statSeenCylExt : Bool := FALSE;',
+    '      statSeenBranchB : Bool := FALSE;',
+    '      statBaseCount : Int := 0;',
+    '      statLastSeqStep : Int := -1;',
+    '      statStepScans : Int := 0;',
     '      bSimMode : Bool := FALSE;',
     '   END_VAR',
     '   VAR_TEMP',
@@ -1435,11 +2298,20 @@ function generateStationVerifyHarness(blueprint) {
     '    #statWaitTmr(IN := #statWaitIn, PT := #statWaitPt);',
     '    #tempDoneWait := #statWaitTmr.Q;',
     '',
+    '    IF "DB_StationCtrl".iSeqStep = #statLastSeqStep THEN',
+    '        IF #statStepScans < 1000 THEN',
+    '            #statStepScans := #statStepScans + 1;',
+    '        END_IF;',
+    '    ELSE',
+    '        #statLastSeqStep := "DB_StationCtrl".iSeqStep;',
+    '        #statStepScans := 0;',
+    '    END_IF;',
+    '',
     '    CASE #statState OF',
     '        0:  // 初始化测试上下文与用例 1 前置条件（未复位急停）',
     '            "DB_TestSummary".running := TRUE;',
     '            "DB_TestSummary".done := FALSE;',
-    '            "DB_TestSummary".totalCases := 7;',
+    `            "DB_TestSummary".totalCases := ${totalCases};`,
     '            "DB_TestSummary".statusCode := 16#0001;',
     ...initNormalInputs,
     '            "DB_StationIO".di_StartBtn := TRUE;',
@@ -1545,13 +2417,14 @@ function generateStationVerifyHarness(blueprint) {
     '                "DB_StationCtrl".bClearCount := FALSE;',
     '                "DB_StationIO".di_StartBtn := TRUE;',
     '                #statWaitIn := TRUE;',
-    `                #statWaitPt := T#${proc.feedTimeMs + proc.processTimeMs + proc.sortTimeMs + 800}ms;`,
+    `                #statWaitPt := T#${autoCycleBudgetMs}ms;`,
     '                #statState := 31;',
     '            END_IF;',
     '',
     '        31: // Case 3b: 自动顺控执行并跟踪物理反馈与限位',
     '            "DB_TestSummary".currentStepIndex := 2;',
     ...simAutoFeedback,
+    ...buildStepSensorSimBlock('            ', {}),
     `            IF ${m0FwdCheck} THEN`,
     '                #statSeenMotorRun := TRUE;',
     '            END_IF;',
@@ -1574,16 +2447,17 @@ function generateStationVerifyHarness(blueprint) {
     '                        "DB_TestSummary".firstFailStep := 2;',
     '                        "DB_TestSummary".firstFailActualDInt := INT_TO_DINT("DB_StationCtrl".iBatchCount);',
     '                        "DB_TestSummary".firstFailExpectedDInt := 1;',
+    '                        IF NOT "DB_StationCtrl".bSystemRunning THEN "DB_TestSummary".firstFailMask := "DB_TestSummary".firstFailMask OR DWORD#16#00000001; END_IF;',
+    `                        IF NOT ${runLampExpr} THEN "DB_TestSummary".firstFailMask := "DB_TestSummary".firstFailMask OR DWORD#16#00000002; END_IF;`,
+    '                        IF NOT #statSeenMotorRun THEN "DB_TestSummary".firstFailMask := "DB_TestSummary".firstFailMask OR DWORD#16#00000004; END_IF;',
+    '                        IF NOT #statSeenCylExt THEN "DB_TestSummary".firstFailMask := "DB_TestSummary".firstFailMask OR DWORD#16#00000008; END_IF;',
     '                    END_IF;',
     '                END_IF;',
-    '                // 进入 Case 4: 电机热过载保护跳闸测试',
-    ...(m0
-      ? [`                "DB_StationIO".di_${m0.safeId}_OverloadNC := FALSE;`]
-      : []),
-    '                #statWaitIn := TRUE;',
-    '                #statWaitPt := T#80ms;',
-    '                #statState := 40;',
+    ...afterCase3Setup,
     '            END_IF;',
+    '',
+    ...case8Blocks,
+    ...case9Blocks,
     '',
     '        40: // Case 4: 验证电机热过载 NC 断开立即停机与报警同步',
     '            "DB_TestSummary".currentCaseIndex := 4;',
@@ -1803,10 +2677,10 @@ function generateStationVerifyHarness(blueprint) {
     '                        "DB_TestSummary".firstFailExpectedBool := FALSE;',
     '                    END_IF;',
     '                END_IF;',
-    '                #statState := 90;',
+    '                #statState := 99;',
     '            END_IF;',
     '',
-    '        90: // 测试完成锁定汇总结果',
+    '        99: // 测试完成锁定汇总结果',
     '            "DB_TestSummary".running := FALSE;',
     '            "DB_TestSummary".done := TRUE;',
     '            "DB_TestSummary".passed := ("DB_TestSummary".failedCases = 0) AND ("DB_TestSummary".passedCases = "DB_TestSummary".totalCases);',
@@ -1818,7 +2692,7 @@ function generateStationVerifyHarness(blueprint) {
     '            END_IF;',
     '',
     '        ELSE',
-    '            #statState := 90;',
+    '            #statState := 99;',
     '    END_CASE;',
     'END_FUNCTION_BLOCK',
     '',
@@ -1847,7 +2721,7 @@ function generateStationVerifyHarness(blueprint) {
       { name: '04_OB_StationVerify.scl', blockName: 'OB_StationVerify', content: obVerify },
     ],
     simInputMapScl: buildFcIoInputMapScl(equipment, { allowSimBypass: true }),
-    totalCases: 7,
+    totalCases,
   };
 }
 
@@ -1875,7 +2749,18 @@ function generateStationPlan(ioSource, processSpec = {}, options = {}) {
 
   const equipment = parsed.equipment;
   assignSafeEquipmentIds(equipment);
-  const proc = normalizeProcessSpec(processSpec, equipment);
+  let proc;
+  try {
+    proc = normalizeProcessSpec(processSpec, equipment, parsed.processSequence);
+  } catch (seqErr) {
+    return {
+      ok: false,
+      blocked: true,
+      action: 'plan_station',
+      error: seqErr.message,
+      sequenceErrors: seqErr.sequenceErrors || [seqErr.message],
+    };
+  }
 
   const goldenUdts = [
     { name: 'UDT_HMI_DualEStop', xml: loadGoldenTemplate('udt', 'UDT_HMI_DualEStop.xml') },

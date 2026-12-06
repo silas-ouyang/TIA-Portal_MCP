@@ -114,6 +114,7 @@ const {
   computeDbLayout,
   analyzeReferencesAndImpact,
   decodeSimaticMl,
+  redteamAuditProject,
   selectSiemensCpu,
   validateProjectSpec,
   validateIoExcel,
@@ -563,6 +564,7 @@ function buildTools(cfg = config, opts = {}) {
         'db_layout（计算非优化标准访问全局 DB 绝对地址 DBn.DBX/DBB/DBW/DBD 偏移表）；' +
         'impact（多文件调用图与变更影响半径分析）；' +
         'decode_xml（将 SimaticML LAD/FBD FlgNet XML 折叠解码为带 UId 溯源的可读伪 SCL）；' +
+        'redteam_audit（面向存量老项目目录的一键离线红队体检：结合 decode_xml + audit + impact 输出中文结构摘要、调用链与分级隐患清单）；' +
         'cpu_select（S7-1200/1500 CPU 离线选型与 MLFB TypeIdentifier）；' +
         'validate_spec（工程 JSON 规格校验与 G5 F-Safety 安全门控）；' +
         'preview_lad（将 .s7dcl 或 lad-spec 离线渲染为可读 ASCII 梯形图预览）；' +
@@ -573,7 +575,7 @@ function buildTools(cfg = config, opts = {}) {
         properties: {
           action: {
             type: 'string',
-            enum: ['audit', 'db_layout', 'impact', 'decode_xml', 'cpu_select', 'validate_spec', 'preview_lad', 'validate_io_excel', 'plan_station'],
+            enum: ['audit', 'db_layout', 'impact', 'decode_xml', 'redteam_audit', 'cpu_select', 'validate_spec', 'preview_lad', 'validate_io_excel', 'plan_station'],
             description: '分析动作',
           },
           content: { type: 'string', description: '源码/XML/Spec JSON 文本（audit / db_layout / decode_xml / validate_spec）' },
@@ -610,6 +612,7 @@ function buildTools(cfg = config, opts = {}) {
           strict_safety_polarity: { type: 'boolean', description: 'validate_io_excel / plan_station 是否强拦截未标注 NC 的急停/安全门/过载（默认 true）' },
           max_io_byte: { type: 'integer', description: 'validate_io_excel 可选 I/Q 字节上限（默认 32768）' },
           max_memory_byte: { type: 'integer', description: 'validate_io_excel 可选 M 字节上限（默认 16384）' },
+          include_decoded: { type: 'boolean', description: 'redteam_audit 是否在结果中包含各 XML 块的完整解码伪 SCL（默认 true）' },
         },
         required: ['action'],
         additionalProperties: false,
@@ -1325,6 +1328,7 @@ if (require.main === module) {
     computeDbLayout,
     analyzeReferencesAndImpact,
     decodeSimaticMl,
+    redteamAuditProject,
     selectSiemensCpu,
     validateProjectSpec,
     validateIoExcel,

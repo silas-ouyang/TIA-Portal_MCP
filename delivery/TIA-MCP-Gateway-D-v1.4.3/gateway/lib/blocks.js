@@ -2255,6 +2255,7 @@ function createBlockHandlers(ctx) {
     const expArgs = { softwarePath, blockPath, exportPath: expDir, preservePath: false };
 
     let compiledNow = Boolean(alreadyCompiled);
+    let precompileErrMsg = '';
     let expRes = await invokeTool(up, 'ExportBlock', expArgs, 600000);
     recordStep('title_export', 'ExportBlock', expArgs, expRes.ok, false, expRes.text);
 
@@ -2267,6 +2268,8 @@ function createBlockHandlers(ctx) {
       if (!cmpDiag.hasTargetErrors) {
         expRes = await invokeTool(up, 'ExportBlock', expArgs, 600000);
         recordStep('title_export_retry', 'ExportBlock', expArgs, expRes.ok, false, expRes.text);
+      } else {
+        precompileErrMsg = (cmpDiag.targetErrors || []).slice(0, 5).join(' | ') || cmpRes.text.slice(0, 800);
       }
     }
 
@@ -2274,8 +2277,10 @@ function createBlockHandlers(ctx) {
       return {
         attempted: true,
         ok: false,
-        phase: 'title_export',
-        error: `ExportBlock 导出待注入 XML 失败：${expRes.text.slice(0, 600)}`,
+        phase: precompileErrMsg ? 'title_precompile' : 'title_export',
+        error: precompileErrMsg
+          ? `title_precompile 编译错误（${block}）：${precompileErrMsg}`
+          : `ExportBlock 导出待注入 XML 失败：${expRes.text.slice(0, 600)}`,
       };
     }
 

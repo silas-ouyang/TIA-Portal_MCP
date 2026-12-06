@@ -218,10 +218,16 @@ function normalizeMlfbKey(s) {
 async function resolveHardwareCatalogEntry(gw, candidateMlfbs) {
   for (const mlfb of candidateMlfbs) {
     const wantedKey = normalizeMlfbKey(mlfb);
-    const res = await bCall(gw, 'SearchHardwareCatalog', { keyword: mlfb, limit: 20 }, 45000).catch(() => null);
-    const rawItems =
+    let res = await bCall(gw, 'SearchHardwareCatalog', { keyword: mlfb, limit: 20 }, 120000).catch(() => null);
+    let rawItems =
       (res && (res.items || res.Items || res.results || res.Results || (res.meta && (res.meta.items || res.meta.results)) || (res.data && (res.data.items || res.data.results)))) ||
       (Array.isArray(res) ? res : []);
+    if (rawItems.length === 0) {
+      res = await bCall(gw, 'SearchHardwareCatalog', { keyword: mlfb, limit: 20 }, 120000).catch(() => null);
+      rawItems =
+        (res && (res.items || res.Items || res.results || res.Results || (res.meta && (res.meta.items || res.meta.results)) || (res.data && (res.data.items || res.data.results)))) ||
+        (Array.isArray(res) ? res : []);
+    }
     const items = rawItems.filter((it) => it && typeof it === 'object' && it.insertable !== false && it.Insertable !== false);
 
     // Prefer exact MLFB match first
@@ -873,10 +879,11 @@ async function main() {
         await sleep(350);
       }
 
+      const expectedTotalCases = bp.verifyHarness.totalCases;
       report.plcsim = summary ? { ...summary, channel: readChannel, dbNumber } : null;
       record(
-        'PLCSIM_ClosedLoop(7Scenarios)',
-        Boolean(summary && summary.done && summary.passed && summary.failedCases === 0 && summary.passedCases === 7),
+        `PLCSIM_ClosedLoop(${expectedTotalCases}Scenarios)`,
+        Boolean(summary && summary.done && summary.passed && summary.failedCases === 0 && summary.passedCases === expectedTotalCases && summary.totalCases === expectedTotalCases),
         summary || 'Timeout waiting for DB_TestSummary.done'
       );
 
@@ -892,7 +899,10 @@ async function main() {
           content: prodInputMapFc.scl,
           confirm: true,
         }, 90000);
-        record('RestoreProduction(FC_IO_InputMap)', wrProdMap && wrProdMap.executed === true, 'bSimMode bypass removed');
+        const rdMapXml = await gwCall(gw, 'd_read_block', { block: 'FC_IO_InputMap', format: 'xml', plc: plcName }, 45000);
+        const mapXmlText = readXmlFromReadBlockRes(rdMapXml);
+        assert(!/bSimMode/i.test(mapXmlText), 'FC_IO_InputMap read-back still contains bSimMode!');
+        record('RestoreProduction(FC_IO_InputMap)', wrProdMap && wrProdMap.executed === true, 'bSimMode bypass removed & XML verified clean');
       }
       for (const name of ['OB_StationVerify', 'DB_StationVerify', 'FB_StationVerify', 'DB_TestSummary']) {
         await bCall(gw, 'DeletePlcBlock', { softwarePath: plcName, blockPath: name, dryRun: false }, 20000);

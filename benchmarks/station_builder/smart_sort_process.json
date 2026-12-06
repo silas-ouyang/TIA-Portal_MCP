@@ -1,0 +1,137 @@
+{
+  "stationName": "SmartSort_Inspect_S7_1500",
+  "plcName": "PLC_1",
+  "cpuMlfb": "6ES7 513-1AM03-0AB0",
+  "cpuVersion": "V3.1",
+  "plcIp": "192.168.250.10",
+  "description": "全新6步传感器触发+高度分拣分支+单步超时保护工艺：步10上料等待入口光电(超时1200ms) -> 步20双气缸定位夹紧(超时1200ms) -> 步30主轴定时250ms加工并按高度光电分支(步40合格出料 / 步50不合格品推杆剔除,超时1200ms) -> 步60推杆复位与批次计数循环",
+  "sequence": {
+    "startStep": 10,
+    "steps": [
+      {
+        "step": 10,
+        "name": "上料输送等待工件到位",
+        "comment": "驱动M01正转上料并保持CYL03阻挡升起，检测上料入口光电传感器到位后转入步20，超时1200ms报警停机",
+        "timeoutMs": 1200,
+        "actions": [
+          { "motor_fwd": "M01_上料输送" },
+          { "cyl_ret": "CYL03_挡料阻挡" }
+        ],
+        "transitions": [
+          {
+            "when": { "sensor": "上料入口光电传感器", "state": true },
+            "next": 20,
+            "comment": "入口光电触发转移至工位夹紧"
+          }
+        ]
+      },
+      {
+        "step": 20,
+        "name": "双气缸并行定位夹紧",
+        "comment": "并行驱动CYL01定位夹紧与CYL03挡料阻挡升起并点亮工位照明，夹紧到位且加工工位光电触发后转入步30，超时1200ms报警",
+        "timeoutMs": 1200,
+        "actions": [
+          { "cyl_ext": "CYL01_定位夹紧" },
+          { "cyl_ext": "CYL03_挡料阻挡" },
+          { "aux_do": "工位照明灯控制" }
+        ],
+        "transitions": [
+          {
+            "when": {
+              "all": [
+                { "cyl_ext_pos": "CYL01_定位夹紧", "state": true },
+                { "sensor": "加工工位到位光电", "state": true }
+              ]
+            },
+            "next": 30,
+            "comment": "夹紧限位与工位到位双条件满足"
+          }
+        ]
+      },
+      {
+        "step": 30,
+        "name": "主轴定时加工与高度品质分支判别",
+        "comment": "保持CYL01夹紧、运行M02加工主轴及润滑油泵250ms，根据成品高度检测光电分支进入步40(合格)或步50(剔除)",
+        "actions": [
+          { "cyl_ext": "CYL01_定位夹紧" },
+          { "motor_fwd": "M02_主轴加工" },
+          { "aux_do": "润滑油泵控制" }
+        ],
+        "transitions": [
+          {
+            "when": {
+              "all": [
+                { "afterMs": 250 },
+                { "sensor": "成品高度检测光电", "state": true }
+              ]
+            },
+            "next": 40,
+            "comment": "高度合格分支进入步40出料"
+          },
+          {
+            "when": {
+              "all": [
+                { "afterMs": 250 },
+                { "sensor": "成品高度检测光电", "state": false }
+              ]
+            },
+            "next": 50,
+            "comment": "高度不合格分支进入步50推杆剔除"
+          }
+        ]
+      },
+      {
+        "step": 40,
+        "name": "合格品松开与出料输送",
+        "comment": "松开CYL01、降下CYL03、启动M03出料滚筒并发送下游要料握手信号250ms后转步60",
+        "actions": [
+          { "cyl_ret": "CYL01_定位夹紧" },
+          { "cyl_ret": "CYL03_挡料阻挡" },
+          { "motor_fwd": "M03_出料滚筒" },
+          { "aux_do": "下游要料握手信号" }
+        ],
+        "transitions": [
+          {
+            "when": { "afterMs": 250 },
+            "next": 60,
+            "comment": "出料输送定时完成转入步60"
+          }
+        ]
+      },
+      {
+        "step": 50,
+        "name": "不合格品分拣推杆剔除",
+        "comment": "松开夹紧并推出CYL02分拣推杆同时点亮蜂鸣器报警输出，推杆伸出到位后转步60，超时1200ms报警",
+        "timeoutMs": 1200,
+        "actions": [
+          { "cyl_ret": "CYL01_定位夹紧" },
+          { "cyl_ext": "CYL02_分拣推杆" },
+          { "aux_do": "蜂鸣器报警输出" }
+        ],
+        "transitions": [
+          {
+            "when": { "cyl_ext_pos": "CYL02_分拣推杆", "state": true },
+            "next": 60,
+            "comment": "推杆伸出到位转入步60复位计数"
+          }
+        ]
+      },
+      {
+        "step": 60,
+        "name": "推杆复位与批次计数累加循环",
+        "comment": "缩回分拣推杆并经PBox单周期累加批次计数，随后自动返回步10循环",
+        "countBatch": true,
+        "actions": [
+          { "cyl_ret": "CYL02_分拣推杆" }
+        ],
+        "transitions": [
+          {
+            "when": { "always": true },
+            "next": 10,
+            "comment": "返回步10等待下一工件"
+          }
+        ]
+      }
+    ]
+  }
+}

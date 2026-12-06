@@ -540,6 +540,263 @@ function detectHeaderRow(rows) {
   return best;
 }
 
+const PROCESS_HEADER_ALIASES = {
+  step: ['步号', '工步', '步骤', '步序', 'step', 'stepno', 'stepid'],
+  name: ['步名', '工步名称', '步骤名', '工步名', '名称', 'name', 'title'],
+  actions: ['动作', '执行器', '输出动作', '执行动作', 'actions', 'outputs', 'actuators'],
+  condition: ['跳转条件', '转移条件', '条件', '触发条件', 'condition', 'when', 'trigger'],
+  next: ['下一步', '目标步', '跳转步', 'next', 'nextstep', 'target'],
+  timeoutMs: ['超时时间', '超时ms', '超时时间ms', '单步超时', 'timeout', 'timeoutms'],
+  countBatch: ['批次计数', '计数', '累加计数', 'countbatch', 'batchcount'],
+  comment: ['注释', '说明', '备注', 'comment', 'desc', 'description'],
+};
+
+const PROCESS_ALIAS_LOOKUP = (() => {
+  const m = new Map();
+  for (const [canon, list] of Object.entries(PROCESS_HEADER_ALIASES)) {
+    for (const alias of list) m.set(alias.toLowerCase(), canon);
+  }
+  return m;
+})();
+
+function detectProcessHeaderRow(rows) {
+  const maxScan = Math.min(rows.length, 15);
+  let best = null;
+  for (let r = 0; r < maxScan; r++) {
+    const row = rows[r] || [];
+    const colMap = new Map();
+    for (let c = 0; c < row.length; c++) {
+      const key = normalizeHeaderCell(row[c]);
+      if (!key) continue;
+      const canon = PROCESS_ALIAS_LOOKUP.get(key);
+      if (canon && !colMap.has(canon)) colMap.set(canon, c);
+    }
+    const hasStep = colMap.has('step');
+    const hasLogicCol = colMap.has('next') || colMap.has('actions') || colMap.has('condition');
+    if (hasStep && hasLogicCol) {
+      if (!best || colMap.size > best.colMap.size) {
+        best = { rowIndex: r, colMap };
+      }
+    }
+  }
+  return best;
+}
+
+function parseTimeLiteralMs(raw) {
+  const s = String(raw || '').trim();
+  if (!s) return NaN;
+  const msM = s.match(/^(\d+(?:\.\d+)?)\s*ms$/i);
+  if (msM) return Math.round(Number(msM[1]));
+  const sM = s.match(/^(\d+(?:\.\d+)?)\s*s$/i);
+  if (sM) return Math.round(Number(sM[1]) * 1000);
+  const num = Number(s);
+  return Number.isFinite(num) ? Math.round(num) : NaN;
+}
+
+function parseActionDsl(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text || /^(?:none|无|-|空)$/i.test(text)) return { actions: [], errors: [] };
+  const tokens = text.split(/[;；,，]+/).map((t) => t.trim()).filter(Boolean);
+  const actions = [];
+  const errors = [];
+  for (const tok of tokens) {
+    let m;
+    if ((m = tok.match(/^motor_fwd\s*[:：]\s*(.+)$/i))) {
+      actions.push({ motor_fwd: m[1].trim() });
+    } else if ((m = tok.match(/^motor_rev\s*[:：]\s*(.+)$/i))) {
+      actions.push({ motor_rev: m[1].trim() });
+    } else if ((m = tok.match(/^cyl_ext\s*[:：]\s*(.+)$/i))) {
+      actions.push({ cyl_ext: m[1].trim() });
+    } else if ((m = tok.match(/^cyl_ret\s*[:：]\s*(.+)$/i))) {
+      actions.push({ cyl_ret: m[1].trim() });
+    } else if ((m = tok.match(/^(?:aux_do|aux)\s*[:：]\s*(.+)$/i))) {
+      actions.push({ aux_do: m[1].trim() });
+    } else if ((m = tok.match(/^(.+?)\s*[:：]\s*(fwd|rev|ext|ret|正转|反转|伸出|缩回)$/i))) {
+      const dev = m[1].trim();
+      const op = m[2].toLowerCase();
+      if (op === 'fwd' || op === '正转') actions.push({ motor_fwd: dev });
+      else if (op === 'rev' || op === '反转') actions.push({ motor_rev: dev });
+      else if (op === 'ext' || op === '伸出') actions.push({ cyl_ext: dev });
+      else actions.push({ cyl_ret: dev });
+    } else {
+      errors.push(`无法解析工艺动作 "${tok}"（支持 <设备>:fwd|rev|ext|ret 或 aux:<变量名>）`);
+    }
+  }
+  return { actions, errors };
+}
+
+function parseConditionDsl(rawText) {
+  const text = String(rawText || '').trim();
+  if (!text || /^(?:always|无条件|立即|true)$/i.test(text)) {
+    return { when: { always: true }, timerMs: null, errors: [] };
+  }
+  const parts = text.split(/\s*(?:&|\bAND\b|且)\s*/i).map((t) => t.trim()).filter(Boolean);
+  const atoms = [];
+  const errors = [];
+  let timerMs = null;
+
+  for (const part of parts) {
+    if (/^(?:always|无条件|true)$/i.test(part)) {
+      atoms.push({ always: true });
+      continue;
+    }
+    let m;
+    if ((m = part.match(/^(?:timer|after|延时)\s*[:：]\s*(.+)$/i))) {
+      const ms = parseTimeLiteralMs(m[1]);
+      if (!Number.isFinite(ms) || ms < 0) {
+        errors.push(`无效延时条件 "${part}"`);
+      } else {
+        timerMs = ms;
+        atoms.push({ timerMs: ms });
+      }
+      continue;
+    }
+    if ((m = part.match(/^(!)?\s*(?:sensor|传感器|光电)\s*[:：]\s*([^=]+?)(?:\s*=\s*(1|0|true|false|on|off))?$/i))) {
+      const neg = Boolean(m[1]);
+      const name = m[2].trim();
+      let state = !neg;
+      if (m[3] !== undefined) {
+        const val = m[3].toLowerCase();
+        state = val === '1' || val === 'true' || val === 'on';
+        if (neg) state = !state;
+      }
+      atoms.push({ sensor: name, state });
+      continue;
+    }
+    if ((m = part.match(/^(!)?\s*(?:cyl_ext|伸出到位)\s*[:：]\s*([^=]+?)(?:\s*=\s*(1|0|true|false))?$/i))) {
+      let state = !m[1];
+      if (m[3] !== undefined) {
+        state = m[3] === '1' || m[3].toLowerCase() === 'true';
+        if (m[1]) state = !state;
+      }
+      atoms.push({ cyl_ext_pos: m[2].trim(), state });
+      continue;
+    }
+    if ((m = part.match(/^(!)?\s*(?:cyl_ret|缩回到位)\s*[:：]\s*([^=]+?)(?:\s*=\s*(1|0|true|false))?$/i))) {
+      let state = !m[1];
+      if (m[3] !== undefined) {
+        state = m[3] === '1' || m[3].toLowerCase() === 'true';
+        if (m[1]) state = !state;
+      }
+      atoms.push({ cyl_ret_pos: m[2].trim(), state });
+      continue;
+    }
+    if ((m = part.match(/^(!)?\s*(?:motor_run|电机运行)\s*[:：]\s*([^=]+?)(?:\s*=\s*(1|0|true|false))?$/i))) {
+      let state = !m[1];
+      if (m[3] !== undefined) {
+        state = m[3] === '1' || m[3].toLowerCase() === 'true';
+        if (m[1]) state = !state;
+      }
+      atoms.push({ motor_running: m[2].trim(), state });
+      continue;
+    }
+    if ((m = part.match(/^(?:analog|模拟量)\s*[:：]\s*([A-Za-z0-9_\u0080-\uFFFF]+)\s*(>=|<=|<>|!=|==|>|<|=)\s*(-?\d+(?:\.\d+)?)$/i))) {
+      const opRaw = m[2] === '=' ? '==' : m[2] === '!=' ? '<>' : m[2];
+      atoms.push({ analog: m[1].trim(), operator: opRaw, value: Number(m[3]) });
+      continue;
+    }
+    errors.push(`无法解析跳转条件 "${part}"`);
+  }
+
+  return {
+    when: atoms.length === 1 ? atoms[0] : { all: atoms },
+    timerMs,
+    errors,
+  };
+}
+
+function parseProcessSheetRows(rows, header, sheetName, addViolation) {
+  const colOf = (k) => header.colMap.get(k);
+  const stepMap = new Map();
+  const orderedSteps = [];
+
+  for (let r = header.rowIndex + 1; r < rows.length; r++) {
+    const row = rows[r] || [];
+    if (row.every((c) => !String(c || '').trim())) continue;
+    const getVal = (k) => {
+      const idx = colOf(k);
+      return idx !== undefined && idx < row.length ? String(row[idx] || '').trim() : '';
+    };
+    const rawStep = getVal('step');
+    if (!rawStep || /^(?:合计|总计|注|备注|说明|total|note)[:：]?/i.test(rawStep)) continue;
+
+    const rowNum = r + 1;
+    const stepNo = Number(rawStep);
+    if (!Number.isInteger(stepNo) || stepNo <= 0) {
+      if (addViolation) {
+        addViolation('INVALID_PROCESS_STEP', 'error', { sheet: sheetName, row: rowNum, tagName: rawStep, field: 'step' }, `工艺表第 ${rowNum} 行步号 "${rawStep}" 必须是正整数。`);
+      }
+      continue;
+    }
+
+    const rawNext = getVal('next');
+    const nextStep = Number(rawNext);
+    if (rawNext === '' || !Number.isInteger(nextStep) || nextStep < 0) {
+      if (addViolation) {
+        addViolation('INVALID_PROCESS_TRANSITION', 'error', { sheet: sheetName, row: rowNum, tagName: String(stepNo), field: 'next' }, `工艺表第 ${rowNum} 行步 ${stepNo} 的下一步 "${rawNext}" 必须是非负整数。`);
+      }
+      continue;
+    }
+
+    const parsedAct = parseActionDsl(getVal('actions'));
+    for (const err of parsedAct.errors) {
+      if (addViolation) {
+        addViolation('INVALID_PROCESS_ACTION', 'error', { sheet: sheetName, row: rowNum, tagName: String(stepNo), field: 'actions' }, `工艺表第 ${rowNum} 行：${err}`);
+      }
+    }
+
+    const parsedCond = parseConditionDsl(getVal('condition'));
+    for (const err of parsedCond.errors) {
+      if (addViolation) {
+        addViolation('INVALID_PROCESS_CONDITION', 'error', { sheet: sheetName, row: rowNum, tagName: String(stepNo), field: 'condition' }, `工艺表第 ${rowNum} 行：${err}`);
+      }
+    }
+
+    const rawTimeout = getVal('timeoutMs');
+    const timeoutMs = rawTimeout ? parseTimeLiteralMs(rawTimeout) : null;
+    if (rawTimeout && (!Number.isFinite(timeoutMs) || timeoutMs < 0)) {
+      if (addViolation) {
+        addViolation('INVALID_PROCESS_TIMEOUT', 'error', { sheet: sheetName, row: rowNum, tagName: String(stepNo), field: 'timeoutMs' }, `工艺表第 ${rowNum} 行超时时间 "${rawTimeout}" 无效。`);
+      }
+    }
+
+    const countBatch = parseOptionalBoolean(getVal('countBatch'), false);
+    const stepName = getVal('name');
+    const comment = getVal('comment');
+
+    let stepObj = stepMap.get(stepNo);
+    if (!stepObj) {
+      stepObj = {
+        step: stepNo,
+        name: stepName || `步${stepNo}`,
+        actions: [],
+        transitions: [],
+      };
+      if (comment) stepObj.comment = comment;
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0) stepObj.timeoutMs = timeoutMs;
+      if (countBatch) stepObj.countBatch = true;
+      stepMap.set(stepNo, stepObj);
+      orderedSteps.push(stepObj);
+    } else {
+      if (stepName && stepObj.name === `步${stepNo}`) stepObj.name = stepName;
+      if (comment && !stepObj.comment) stepObj.comment = comment;
+      if (Number.isFinite(timeoutMs) && timeoutMs > 0 && !stepObj.timeoutMs) stepObj.timeoutMs = timeoutMs;
+      if (countBatch) stepObj.countBatch = true;
+    }
+
+    if (parsedAct.actions.length > 0 && stepObj.actions.length === 0) {
+      stepObj.actions.push(...parsedAct.actions);
+    }
+    stepObj.transitions.push({
+      when: parsedCond.when,
+      next: nextStep,
+      ...(comment ? { comment } : {}),
+    });
+  }
+
+  return orderedSteps.length > 0 ? { startStep: orderedSteps[0].step, steps: orderedSteps } : null;
+}
+
 function inferRoleFromRow(entry) {
   const explicit = String(entry.role || '').trim().toLowerCase();
   if (explicit) return explicit;
@@ -754,12 +1011,27 @@ function parseAndValidateIo(input = {}, options = {}) {
 
   const entries = [];
   const skippedSheets = [];
+  const processSheets = [];
+  let processSequence = null;
 
   for (const sheet of sheets) {
     const rows = Array.isArray(sheet.rows) ? sheet.rows : [];
     const header = detectHeaderRow(rows);
     if (!header) {
-      skippedSheets.push(sheet.name);
+      const procHeader = detectProcessHeaderRow(rows);
+      if (procHeader) {
+        const parsedProc = parseProcessSheetRows(rows, procHeader, sheet.name, addViolation);
+        processSheets.push(sheet.name);
+        if (parsedProc) {
+          if (!processSequence) {
+            processSequence = parsedProc;
+          } else {
+            processSequence.steps.push(...parsedProc.steps);
+          }
+        }
+      } else {
+        skippedSheets.push(sheet.name);
+      }
       continue;
     }
 
@@ -1083,6 +1355,8 @@ function parseAndValidateIo(input = {}, options = {}) {
     warningCount,
     violations,
     skippedSheets,
+    processSheets,
+    processSequence,
     summary: buildIoSummary(entries, equipment),
     entries,
     equipment,
@@ -1358,6 +1632,8 @@ function validateIoExcel(args = {}) {
     warningCount: res.warningCount,
     violations: res.violations,
     skippedSheets: res.skippedSheets,
+    processSheets: res.processSheets || [],
+    hasProcessSequence: Boolean(res.processSequence),
     summary: res.summary,
     tagTables: res.equipment.tagTables.map((t) => ({ tableName: t.tableName, count: t.tags.length })),
   };
@@ -1369,4 +1645,5 @@ module.exports = {
   parsePlcAddress,
   parseAndValidateIo,
   validateIoExcel,
+  parseProcessSheetRows,
 };

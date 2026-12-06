@@ -544,14 +544,16 @@ Openness 对 CPU「防护与安全」页面仅暴露有限动态属性（不得�
 2. **硬崩定位滞后一拍（N vs N-1）**：Openness 基于 `.NET Remoting` 命名管道 IPC；当第 `N-1` 次调用把 TIA Portal 搞崩溃时，异常不会立即抛出，而是第 `N` 次调用才收到 `CommunicationObjectFaultedException` / `RemotingException`。排查硬崩时必须看崩溃前最后一条**未配对**（有 BEFORE 无 RETURNED）的日志，且必须用**追加写**而非覆写记录。
 3. **变更检测（V21+ / 精细指纹）**：Openness 没有全局 diff API，可按目标使用 `FingerprintProvider`（按代码/接口/属性/注释分面指纹）与 `SafetySignatureProvider`（F-PLC 安全签名）；跨版本/网关 D 层统一由 `d_read_block.content_hash` + `d_write_block.expected_hash` + `read_back: true` 兜底。
 4. **工艺对象（TO）与软件单元边界**：`PlcSoftware.TechnologicalObjectGroup` **只存在于 PLC 根软件下，Software Units 内没有工艺对象容器**；从全局库 `MasterCopy` 放置工艺对象时，必须走 `TechnologicalObjectComposition.CreateFrom(...)`，绝不能投给 `BlockGroup.Blocks.CreateFrom(...)`。
-5. **SIMATIC SD（`.s7dcl`）往返修改铁律**：每个 `{ S7_Language := "LAD" }` pragma 必须紧贴在对应 `NETWORK` 前一行；批量清理文本时**严禁用 `^\{.*\}$` 正则全删花括号行**，否则会误删 `RUNG` 内部合法的 `{ S7_Templates := "..." }` pragma 导致导入失败。
-6. **WinCC Unified 脚本与控件实测避坑**：
+5. **SIMATIC SD（`.s7dcl`）往返修改铁律**：每个 `{ S7_Language := "LAD" }` pragma 必须紧贴在对应 `NETWORK` 前一行；批量清理文本时**严禁用 `^\{.*\}$` 正则全删花括号行**，否则会误删 `RUNG` 内部合法的 `{ S7_Templates := "..." }` pragma 导致导入失败。同时在 V20 下**不要在同一 `NETWORK` 中混放大量 `.TON`/`.TONR` 与 `wire#` 分支置位/复位 `Move`**（会触发 V20 `"The network is not supported in this version."`）：应将纯 `.TON` 梯级拆成独立定时器网络（每网建议 <= 3 个且定时预设绑定 `VAR` 静态 `Time` 变量），故障锁存（`Contact(#ton.Q) -> wire# -> S_Coil + Move`）、故障复位与状态输出各自独立成网。
+6. **通用工艺步序整站生成（`plan_station`）**：支持通过 JSON `sequence` 或 Excel `.xlsx`「工艺步序」页（步号/动作/跳转条件/下一步/超时/批次计数）自动生成任意工位与步数的 V20 中文 LAD `FB_StationSeq_LAD`（每步前置 `#tempCurStep` 快照与倒序步跳转防连跳、传感器触发/定时/条件分支/并行多执行器/单步超时监控与 `bSeqTimeoutFault` 停机锁存，生产版零 `bSimMode` 旁路），同时 100% 向后兼容旧 4 步 `sample_line_process.json`。
+7. **WinCC Unified 脚本与控件实测避坑**：
    - 不要把 `string[]` 直接赋给 `Trigger.Tags`，会导致 HMI 编译报 `"The configured tag is invalid"`（应按官方对象/脚本触发模式绑定）。
    - `HmiTouchArea` 在运行时只触发 `GestureDetected` 事件而非标准点击事件，交互点按区优先使用近透明矩形/标准按钮方案。
    - 走网关 D 建 Unified 画面时，优先通过 `d_call` 调用上游 B 内置的 59 个 HMI 工具（如 `ApplyUnifiedHmiScreenDesignJson`、`EnsureUnifiedHmiScreenItem`、`EnsureUnifiedHmiDiscreteAlarm`、`CompileAndDiagnoseHmi`），勿手搓未验证 XML。
 7. **Gateway D v1.5.0 离线分析与安全护栏（无需连 TIA）**：
    - 非优化标准访问 DB 偏移计算：先导出 DB 及关联 UDT，调用 `d_analyze(action: "db_layout")` 生成 `DBn.DBX/DBB/DBW/DBD` 偏移表（优化访问 DB 会 fail-closed 拒绝）。
-   - SimaticML LAD/FBD XML 可读化：调用 `d_analyze(action: "decode_xml")` 折叠成带 `UId` 溯源的伪 SCL；任何 `unfoldedParts` 必须回查原 XML。
+   - SimaticML LAD/FBD XML 可读化：调用 `d_analyze(action: "decode_xml")` 折叠成带 `UId` 溯源的伪 SCL（已覆盖 `CTU`/`CTD`/`CTUD`、`TON`/`TONR`、算术/比较/定标、`Sr`/`Rs` 及 FB/FC `<Call>` 实参绑定）；任何 `unfoldedParts` 必须回查原 XML。
+   - 存量老项目离线红队体检：对导出的整目录块调用 `d_analyze(action: "redteam_audit", dir: "...")`，一次性聚合双线圈、孤立块、标准访问 DB、Know-How 保护块、跨块读写（含 XML `Coil`/`Move`/`Call` 输出写追踪）与中文体检摘要。
    - 写块前离线自检：调用 `d_analyze(action: "audit")` 提前拦截 `stateful-on-temp`（定时器/边沿放 `VAR_TEMP`）、`state-machine-deadend` 与双线圈覆盖；F-Safety 安全块受 G5 门控默认禁改（除非人工确认 `allow_safety_overwrite: true`）。
 
 ## 12. 来源说明

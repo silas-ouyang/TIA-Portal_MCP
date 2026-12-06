@@ -186,7 +186,7 @@ function getPrompt(name, rawArgs = {}) {
     const plc = args.plc ? String(args.plc).trim() : 'PLC';
     text = [
       `请对 "${target}" 执行基于证据的离线 PLC 代码安全与质量审查（严禁修改工程）：`,
-      `1. 若 "${target}" 为本地文件或目录，直接调用 \`d_analyze({ action: "audit", file_path: "${target}" })\`；若为目录可同时调 \`d_analyze({ action: "impact", dir: "${target}" })\`。`,
+      `1. 若 "${target}" 为导出老工程目录，优先调用 \`d_analyze({ action: "redteam_audit", dir: "${target}" })\` 一次性获得结构摘要、调用链、解码伪 SCL 与分级隐患；也可按需分步调 \`audit\` 与 \`impact\`。`,
       `2. 若 "${target}" 是 TIA 工程中的块名，先只读连接并调用 \`d_read_block({ block: "${target}", plc: "${plc}", format: "xml" })\`（或 s7dcl），再对导出文本调 \`d_analyze(action: "audit")\`。`,
       '3. 若是 SimaticML LAD/FBD XML，额外调用 `d_analyze({ action: "decode_xml", ... })` 折叠为带 `UId` 溯源的伪 SCL 并检查 `unfoldedParts` 告警。',
       '4. 若涉及标准访问全局 DB 绝对地址映射，可调用 `d_analyze({ action: "db_layout", ... })` 生成精确偏移表。',
