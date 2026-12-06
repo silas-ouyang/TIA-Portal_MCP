@@ -1,6 +1,6 @@
 # TIA Gateway D (v1.6.0)
 
-把 A / B / C / W 四套 TIA Portal MCP 收进**一个** stdio MCP 服务器，并内置完全离线的工程分析与整站综合套件 `d_analyze`。宿主只认 D，D 内部按版本、工程后缀与环境能力路由（目录名保持 `TIA-MCP-Gateway-D-v1.4.3` 以兼容已有宿主 MCP 路径配置）。
+把 A / B / C / W 四套 TIA Portal MCP 收进**一个** stdio MCP 服务器，并内置不依赖博途运行的离线分析与整站生成工具 `d_analyze`。宿主只认 D，D 内部按版本、工程后缀与环境能力路由（目录名保持 `TIA-MCP-Gateway-D-v1.4.3` 以兼容已有宿主 MCP 路径配置）。
 
 ```text
 AI 客户端（Antigravity / Claude Desktop / Claude Code / Cursor / VS Code / Codex / Gemini CLI / WorkBuddy / opencode / DeepSeek Harness）
@@ -37,9 +37,9 @@ D 把会话与事务护栏收进代码：切上游自动断开上一个受管会
 - `lib/lad_builder.js`：LAD 紧凑规格编译器（`renderLadBlock` / `validateLadSpec` / `renderLadAsciiPreview`）、V20/V21 双栈方言与 V20 中文标题 `MultilingualText` 注入/回读（`injectSimaticMlMultilingualTexts` / `extractSimaticMlMultilingualTexts`），以及 `.s7dcl` 静态防崩溃守卫（`validateS7dclSource`）。
 - `lib/safety.js`：只读模式（`--read-only` / `D_READ_ONLY=1` / `config.readOnly`）硬拦截与 `CallTool` 递归解包、绑定预设（`presets`）冲突检查、在线/下载 IP 白名单（`allowedOnlineTargets` / `D_ALLOWED_ONLINE_TARGETS`）、`OUTCOME_UNKNOWN` 禁重放判定、危险导出路径校验、以及 `.xml` / `.s7res` 落盘可读性检验。
 - `lib/prompts.js`：原生 MCP Workflow Prompts（`tia_audit_project` / `tia_safe_edit_block` / `tia_block_impact` / `tia_diagnose_plc` / `tia_code_review` / `tia_handoff_deploy`），供不含本地 Skills 的客户端通过 `prompts/list` 与 `prompts/get` 调用。
-- `lib/analyzer.js`：完全离线只读工程分析与综合套件 `d_analyze`（`audit` / `db_layout` / `impact` / `decode_xml` / `redteam_audit` / `cpu_select` / `validate_spec` / `preview_lad` / `validate_io_excel` / `plan_station`）。
-- `lib/xlsx_io.js`：零依赖 OOXML `.xlsx`/`.csv` 读写器与 14 类点表/工艺步序表前置防呆校验器（含模糊表头/封面页跳过、`%IX`/`%QX` 位地址支持与 Excel「工艺步序」页解析）。
-- `lib/station_gen.js`：通用步序表驱动的 S7-1500 整站综合生成器（工艺互锁 + 多步分支/单步超时 V20 中文 LAD `FB_StationSeq_LAD` + 生产零 `bSimMode` 旁路 + 黄金 UDT/FB + WinCC Unified 离散报警 + PLCSIM 验收 Harness）。
+- `lib/analyzer.js`：纯离线只读工程分析与整站生成入口 `d_analyze`（`audit` / `db_layout` / `impact` / `decode_xml` / `redteam_audit` / `cpu_select` / `validate_spec` / `preview_lad` / `validate_io_excel` / `plan_station`）。
+- `lib/xlsx_io.js`：零依赖 OOXML `.xlsx`/`.csv` 读写器与 14 类点表/工艺步序检查（支持模糊表头、封面页跳过、`%IX`/`%QX` 位地址和 Excel「工艺步序」页解析）。
+- `lib/station_gen.js`：通用步序驱动的 S7-1500 整站生成（工艺互锁 + 多步分支/超时 V20 中文 LAD `FB_StationSeq_LAD`，生产代码无 `bSimMode` 旁路，配套黄金 UDT/FB、WinCC Unified 报警与 PLCSIM 验证块）。
 
 ## 工具面（17 个，只读模式 11 个）
 
@@ -61,7 +61,7 @@ D 把会话与事务护栏收进代码：切上游自动断开上一个受管会
 | `d_download` | 下载到 PLC（缺网卡/IP 直接报错；A 需 `allow_physical_plc: true`；支持 `allow_cpu_stop`、`start_cpu_after_download` 及可选 `password` / `plc_master_secret_password` / `module_read_password` / `module_write_password` 透传，`confirm`） |
 | `d_finish` | 收尾三连：转离线 → 编译（`requireZeroErrors` 默认 `true`）→ 保存；存在 `pending_recovery.json` 时默认阻断保存（支持 `allow_dirty_save`） |
 | `d_diag` | 统一诊断面板：`mode`（`all` \| `online` \| `plc_web` \| `audit`）。聚合 (1) TIA 上游在线状态（已连接时）；(2) 可选 PLC Web API `https://<plc_ip>/api/jsonrpc`（显式传 `plc_ip` 才调用且受 `allowedOnlineTargets` 约束，支持 `read_vars` / `browse_var` / `include_alarms`）；(3) `pending_recovery.json` 与 `runtime/d.log` 哈希链完整性（`chainIntegrity`）、审计尾部及 `usageSummary`。无需先 `d_connect` |
-| `d_analyze` | 完全离线只读分析与整站综合套件（支持 `--read-only`）：`audit`（语义与安全审计）、`db_layout`（标准访问 DB 绝对偏移表）、`impact`（调用图与 XML 写追踪）、`decode_xml`（SimaticML `FlgNet` 折叠伪 SCL + `UId` 溯源）、`redteam_audit`（存量目录一键红队体检）、`cpu_select`（S7-1200/1500 选型）、`validate_spec`（工程 Spec 规则 + G5 安全门控）、`preview_lad`、`validate_io_excel`、`plan_station` |
+| `d_analyze` | 纯离线只读分析与整站生成工具（支持 `--read-only`）：`audit`、`db_layout`、`impact`、`decode_xml`、`redteam_audit`、`cpu_select`、`validate_spec`、`preview_lad`、`validate_io_excel`、`plan_station` |
 
 `d_call` 是全功能的保证，B 维持默认 **`lite` 档（65 个可见工具）**：不在 lite 档的绝大多数 L2 工具会通过 B 的 `CallTool` 转发；但 B 源码 `McpServer.ToolBridge.cs` 会拒绝经 `CallTool` 转发 `InvokeObject`/`InvokeService(..., allowWrite: true)`，且编译门始终使用 `lite` 档内置的 `CompileAndDiagnosePlc`。
 
